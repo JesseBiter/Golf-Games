@@ -1,0 +1,1075 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#0c2417" />
+<title>Wolf &amp; Snake</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: #0c2417; }
+  input, button, select, textarea { font-family: Georgia, 'Times New Roman', serif; }
+  input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  table { border-collapse: collapse; }
+  select option { color: #12281c; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #e0c264; outline-offset: 2px; }
+  a { color: inherit; }
+  .scroll::-webkit-scrollbar { height: 6px; }
+  .scroll::-webkit-scrollbar-thumb { background: #24503b; border-radius: 3px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef } = React;
+
+/* ---------- constants ---------- */
+const COL = "golfrooms";
+const DEVKEY = "golf-device";
+const ROOMKEY = "golf-room";
+const ROSTERKEY = "golf-roster";
+const PREFKEY = "golf-prefs";
+const DAY = 24 * 60 * 60 * 1000;
+const C = {
+  bg: "#0c2417", card: "#123322", line: "#1a4630", border: "#20523a",
+  cream: "#f4efe6", gold: "#e0c264", sage: "#7fa08c", tan: "#c9b98a",
+  red: "#e08a7a", green: "#7bd88f", dim: "#3d6650",
+};
+
+const firebaseConfig = {
+  apiKey: "AIzaSyCrvYScy_AqlM6d_kYQ2pUQ1FSURYdHWho",
+  authDomain: "swoop-game.firebaseapp.com",
+  projectId: "swoop-game",
+  storageBucket: "swoop-game.firebasestorage.app",
+  messagingSenderId: "1023740198385",
+  appId: "1:1023740198385:web:87cb93a36df1ac33c49850",
+};
+let db = null;
+try { if (window.firebase && firebase.initializeApp) { firebase.initializeApp(firebaseConfig); db = firebase.firestore(); } } catch (e) { db = null; }
+const SYNC = !!db;
+
+/* ---------- small helpers ---------- */
+function deviceId() {
+  try {
+    let d = localStorage.getItem(DEVKEY);
+    if (!d) { d = Math.random().toString(36).slice(2) + Date.now().toString(36); localStorage.setItem(DEVKEY, d); }
+    return d;
+  } catch (e) { return "anon"; }
+}
+const ME = deviceId();
+function cleanCode(s) { return (s || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 20); }
+function money(n) {
+  const neg = n < 0;
+  const v = Math.round((Math.abs(n) + Number.EPSILON) * 100) / 100;
+  return (neg ? "-$" : "$") + (Number.isInteger(v) ? v : v.toFixed(2));
+}
+function fmtDate(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + ", " +
+         d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+function readJSON(key, fallback) {
+  try { const r = localStorage.getItem(key); return r ? JSON.parse(r) : fallback; } catch (e) { return fallback; }
+}
+function writeJSON(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) {} }
+
+/* roster remembers who you play with */
+function getRoster() { return readJSON(ROSTERKEY, []); }
+function bumpRoster(players) {
+  const r = getRoster();
+  players.forEach((p) => {
+    const hit = r.find((x) => x.name.toLowerCase() === p.name.toLowerCase());
+    if (hit) { hit.count = (hit.count || 0) + 1; hit.last = Date.now(); if (p.venmo) hit.venmo = p.venmo; if (p.phone) hit.phone = p.phone; }
+    else r.push({ name: p.name, venmo: p.venmo || "", phone: p.phone || "", count: 1, last: Date.now() });
+  });
+  writeJSON(ROSTERKEY, r);
+}
+
+/* payment links */
+function venmoLink(handle, amt, note) {
+  const a = (Math.round(amt * 100) / 100).toFixed(2);
+  const base = "https://venmo.com/?txn=charge&amount=" + a + "&note=" + encodeURIComponent(note);
+  const h = (handle || "").replace(/^@/, "").trim();
+  return h ? base + "&recipients=" + encodeURIComponent(h) : base;
+}
+function smsLink(phone, body) {
+  const p = (phone || "").replace(/[^0-9+]/g, "");
+  const isApple = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
+  return "sms:" + p + (isApple ? "&" : "?") + "body=" + encodeURIComponent(body);
+}
+
+/* ---------- scoring math ---------- */
+function wolfTotals(players, holes) {
+  const t = {}; (players || []).forEach((p) => { t[p.name] = 0; });
+  (holes || []).forEach((h) => {
+    const w = (h && h.wolf) || {};
+    Object.keys(w).forEach((n) => { if (t[n] !== undefined && w[n] > 0) t[n] += w[n]; });
+  });
+  return t;
+}
+function snakeState(players, holes, stake, grow) {
+  const names = (players || []).map((p) => p.name);
+  let bag = 0, holders = [], lastHole = 0, count = 0;
+  (holes || []).forEach((h, i) => {
+    const s = ((h && h.snake) || []).filter((n) => names.indexOf(n) >= 0);
+    if (s.length) {
+      bag += grow === "hole" ? stake : stake * s.length;
+      count += s.length;
+      holders = s; lastHole = i + 1;
+    }
+  });
+  return { bag: bag, holders: holders, lastHole: lastHole, count: count };
+}
+function wolfDebts(players, totals) {
+  const out = []; const names = (players || []).map((p) => p.name);
+  names.forEach((a) => names.forEach((b) => {
+    if (a !== b && totals[b] > totals[a]) out.push({ from: a, to: b, amt: totals[b] - totals[a], why: "Wolf" });
+  }));
+  return out;
+}
+function snakeDebts(players, st, payout) {
+  const out = [];
+  if (!st.holders.length || !st.bag) return out;
+  const others = (players || []).map((p) => p.name).filter((n) => st.holders.indexOf(n) < 0);
+  if (!others.length) return out;
+  const perOther = payout === "each" ? st.bag : st.bag / others.length;
+  others.forEach((o) => st.holders.forEach((h) => {
+    out.push({ from: h, to: o, amt: perOther / st.holders.length, why: "Snake" });
+  }));
+  return out;
+}
+function netDebts(list) {
+  const m = {};
+  list.forEach((d) => { const k = d.from + "|" + d.to; m[k] = (m[k] || 0) + d.amt; });
+  const done = {}; const out = [];
+  Object.keys(m).forEach((k) => {
+    if (done[k]) return;
+    const parts = k.split("|"), a = parts[0], b = parts[1], rk = b + "|" + a;
+    done[k] = 1; done[rk] = 1;
+    const amt = m[k] - (m[rk] || 0);
+    if (amt > 0.004) out.push({ from: a, to: b, amt: amt });
+    else if (amt < -0.004) out.push({ from: b, to: a, amt: -amt });
+  });
+  return out.sort((x, y) => y.amt - x.amt);
+}
+function netPositions(players, debts) {
+  const n = {}; (players || []).forEach((p) => { n[p.name] = 0; });
+  debts.forEach((d) => { if (n[d.from] !== undefined) n[d.from] -= d.amt; if (n[d.to] !== undefined) n[d.to] += d.amt; });
+  return n;
+}
+/* Wolf tees off first. Holes 1 to 14 it rotates by tee order.
+   From cash alley on, whoever has the fewest points is the wolf and sets the order. */
+function lowestName(g, upToHole) {
+  const names = (g.players || []).map((p) => p.name);
+  if (!names.length) return null;
+  const played = upToHole === undefined ? (g.holes || []) : (g.holes || []).slice(0, upToHole - 1);
+  const t = wolfTotals(g.players, played);
+  let lo = names[0];
+  names.forEach((n) => { if (t[n] < t[lo]) lo = n; });
+  return lo;
+}
+function lowestTied(g, upToHole) {
+  const names = (g.players || []).map((p) => p.name);
+  const played = upToHole === undefined ? (g.holes || []) : (g.holes || []).slice(0, upToHole - 1);
+  const t = wolfTotals(g.players, played);
+  const min = Math.min.apply(null, names.map((n) => t[n]));
+  return names.filter((n) => t[n] === min);
+}
+function wolfFor(g, hole) {
+  if (hole >= (g.cashHole || 15)) return lowestName(g, hole);
+  const order = g.order || [];
+  if (!order.length) return null;
+  return order[(((hole - 1) % order.length) + order.length) % order.length];
+}
+
+/* ---------- caddie lines ---------- */
+function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
+function caddieLine(g, holeNo) {
+  const players = g.players || [];
+  if (players.length < 2) return "";
+  const t = wolfTotals(players, g.holes);
+  const sorted = players.map((p) => p.name).sort((a, b) => t[b] - t[a]);
+  const lead = sorted[0], second = sorted[1], last = sorted[sorted.length - 1];
+  const gap = t[lead] - t[second];
+  const spread = t[lead] - t[last];
+  const st = snakeState(players, g.holes, g.snakeStake || 10, g.snakeGrow || "putt");
+  const pool = [];
+  if (g.games && g.games.snake && st.holders.length) pool.push(
+    st.holders.join(" and ") + " holding the bag at " + money(st.bag) + ". Lag it up there.",
+    "Bag is " + money(st.bag) + " and " + st.holders.join(" and ") + " owns it. Somebody bail them out.",
+    st.holders[0] + " has the snake. Everybody else, two putt and shut up.");
+  if (g.games && g.games.wolf) {
+    if (gap === 0) pool.push(lead + " and " + second + " are dead even. Somebody has to blink.");
+    else if (gap <= 2) pool.push(lead + " up " + gap + " on " + second + ". That is nothing.", "Top two are basically tied. Nobody breathe.");
+    if (spread >= 15) pool.push(last + " is a long way back. Cash alley is the only hope.", lead + " up " + spread + " on " + last + ". Different tournaments at this point.");
+    if (t[last] === 0) pool.push(last + " still on zero. At some point you have to win a hole.");
+    pool.push(lead + " leads with " + t[lead] + ". For now.");
+  }
+  const generic = [
+    "Hole " + holeNo + " in the books. Keep it moving.",
+    "Card is updated. Somebody is doing math in their head.",
+    "Onward. The wallets get lighter from here.",
+  ];
+  return pick(pool.length ? pool.concat(generic.slice(0, 1)) : generic);
+}
+
+/* ---------- shared bits ---------- */
+const box = { background: C.card, borderRadius: 14, padding: 16, border: "1px solid " + C.border, marginBottom: 14 };
+const eyebrow = { fontSize: 11, letterSpacing: "0.18em", textTransform: "uppercase", color: C.tan, marginBottom: 12 };
+const inp = { fontSize: 16, padding: "9px 10px", borderRadius: 10, border: "1px solid #2f6349", background: C.bg, color: "#fff", outline: "none", fontFamily: "Georgia, serif" };
+const solid = { padding: "10px 16px", borderRadius: 10, border: "none", background: C.gold, color: "#12281c", fontWeight: 700, cursor: "pointer", fontSize: 16 };
+const ghost = { padding: "10px 14px", borderRadius: 10, border: "1px solid " + C.border, background: "transparent", color: C.sage, fontSize: 15, cursor: "pointer" };
+const link = { background: "none", border: "none", color: C.sage, fontSize: 13, cursor: "pointer", padding: 0 };
+
+function Chip({ label, on, onClick }) {
+  return (
+    <button onClick={onClick} style={{
+      padding: "7px 13px", borderRadius: 999, cursor: "pointer", fontSize: 15,
+      border: "1px solid " + (on ? C.gold : C.border),
+      background: on ? C.gold : "transparent", color: on ? "#12281c" : C.cream, fontWeight: on ? 700 : 400,
+    }}>{label}</button>
+  );
+}
+
+/* scorecard strip across the top */
+function HoleStrip({ g, current }) {
+  const total = g.totalHoles || 18;
+  const holes = g.holes || [];
+  const arr = [];
+  for (let i = 1; i <= total; i++) arr.push(i);
+  return (
+    <div className="scroll" style={{ overflowX: "auto", display: "flex", gap: 3, paddingBottom: 6, marginBottom: 14 }}>
+      {arr.map((h) => {
+        const played = h <= holes.length;
+        const isNow = h === current;
+        const snaked = played && ((holes[h - 1] || {}).snake || []).length > 0;
+        return (
+          <div key={h} style={{
+            minWidth: 26, height: 30, borderRadius: 5, flex: "0 0 auto",
+            display: "flex", alignItems: "center", justifyContent: "center",
+            fontSize: 12, fontVariantNumeric: "tabular-nums",
+            background: isNow ? C.gold : played ? C.line : "transparent",
+            color: isNow ? "#12281c" : played ? C.cream : C.dim,
+            border: "1px solid " + (isNow ? C.gold : h === (g.cashHole || 15) ? C.tan : C.border),
+            fontWeight: isNow ? 700 : 400,
+            position: "relative",
+          }}>
+            {h}
+            {snaked && <span style={{ position: "absolute", bottom: 1, fontSize: 8, color: C.red }}>&bull;</span>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Standings({ g }) {
+  const players = g.players || [];
+  const t = wolfTotals(players, g.holes);
+  const st = snakeState(players, g.holes, g.snakeStake || 10, g.snakeGrow || "putt");
+  const debts = [].concat(
+    g.games && g.games.wolf ? wolfDebts(players, t) : [],
+    g.games && g.games.snake ? snakeDebts(players, st, g.snakePayout || "split") : []
+  );
+  const net = netPositions(players, netDebts(debts));
+  const rows = players.map((p) => p.name).sort((a, b) => (net[b] - net[a]) || (t[b] - t[a]));
+  const wolfOn = !!(g.games && g.games.wolf);
+  return (
+    <div style={box}>
+      <div style={eyebrow}>Where it stands</div>
+      {rows.map((n, i) => (
+        <div key={n} style={{ display: "flex", alignItems: "center", padding: "11px 0", borderBottom: i < rows.length - 1 ? "1px solid " + C.line : "none" }}>
+          <span style={{ width: 26, fontSize: 18, color: i === 0 ? C.gold : "#6d8d79", fontWeight: 700 }}>{i + 1}</span>
+          <span style={{ flex: 1, fontSize: 20, color: i === 0 ? "#f7f2e6" : "#d7e2d9", fontWeight: i === 0 ? 700 : 400 }}>
+            {n}
+            {st.holders.indexOf(n) >= 0 && <span style={{ marginLeft: 8, fontSize: 11, color: C.red, letterSpacing: "0.1em" }}>SNAKE</span>}
+          </span>
+          {wolfOn && <span style={{ fontSize: 14, color: C.sage, marginRight: 14 }}>{t[n]} pts</span>}
+          <span style={{ fontSize: 20, fontWeight: 700, minWidth: 74, textAlign: "right", color: net[n] > 0 ? C.green : net[n] < 0 ? C.red : C.sage, fontVariantNumeric: "tabular-nums" }}>
+            {net[n] > 0 ? "+" : ""}{money(net[n])}
+          </span>
+        </div>
+      ))}
+      {!players.length && <div style={{ color: C.sage, fontSize: 15 }}>No players yet.</div>}
+      <div style={{ fontSize: 11, color: C.sage, marginTop: 10 }}>Dollar figure is where you land if the round ended right now.</div>
+    </div>
+  );
+}
+
+function SnakeBag({ g }) {
+  const st = snakeState(g.players, g.holes, g.snakeStake || 10, g.snakeGrow || "putt");
+  const others = (g.players || []).map((p) => p.name).filter((n) => st.holders.indexOf(n) < 0);
+  const perOther = !others.length ? 0 : (g.snakePayout === "each" ? st.bag : st.bag / others.length);
+  return (
+    <div style={{ ...box, borderColor: st.holders.length ? C.red : C.border }}>
+      <div style={eyebrow}>The bag</div>
+      <div style={{ display: "flex", alignItems: "baseline", gap: 12 }}>
+        <span style={{ fontSize: 40, fontWeight: 700, color: C.gold, fontVariantNumeric: "tabular-nums" }}>{money(st.bag)}</span>
+        <span style={{ fontSize: 14, color: C.sage }}>{st.count} three putt{st.count === 1 ? "" : "s"}</span>
+      </div>
+      <div style={{ fontSize: 16, color: C.cream, marginTop: 8 }}>
+        {st.holders.length
+          ? <span>Holding it: <b style={{ color: C.red }}>{st.holders.join(" and ")}</b> since hole {st.lastHole}</span>
+          : <span style={{ color: C.sage }}>Nobody has three putted yet. Bag is empty.</span>}
+      </div>
+      {st.holders.length > 0 && others.length > 0 && (
+        <div style={{ fontSize: 13, color: C.sage, marginTop: 8 }}>
+          Right now that is {money(perOther)} to each of the other {others.length} player{others.length === 1 ? "" : "s"}
+          {st.holders.length > 1 ? ", split between the " + st.holders.length + " holders" : ""}.
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CashAlley({ g }) {
+  const players = g.players || [];
+  const t = wolfTotals(players, g.holes);
+  const rows = players.map((p) => p.name).sort((a, b) => t[b] - t[a]);
+  const lead = rows[0];
+  return (
+    <div style={{ ...box, borderColor: C.gold, borderLeft: "3px solid " + C.gold }}>
+      <div style={{ ...eyebrow, color: C.gold }}>Cash alley</div>
+      <div style={{ fontSize: 15, color: C.cream, marginBottom: 12, lineHeight: 1.45 }}>
+        Holes {g.cashHole || 15} to {g.totalHoles || 18}. Lowest points is the wolf and sets the order.
+        Max bet is half of what you are down to {lead}.
+      </div>
+      {rows.map((n, i) => {
+        const down = t[lead] - t[n];
+        return (
+          <div key={n} style={{ display: "flex", alignItems: "center", padding: "9px 0", borderBottom: i < rows.length - 1 ? "1px solid " + C.line : "none" }}>
+            <span style={{ flex: 1, fontSize: 18, color: C.cream }}>{n}</span>
+            <span style={{ fontSize: 14, color: C.sage, marginRight: 16 }}>{down === 0 ? "leader" : "down " + down}</span>
+            <span style={{ fontSize: 18, fontWeight: 700, color: down === 0 ? C.sage : C.gold, minWidth: 70, textAlign: "right" }}>
+              {down === 0 ? "\u00b7" : "max " + Math.floor(down / 2)}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function History({ g }) {
+  const players = g.players || [];
+  const holes = g.holes || [];
+  if (!holes.length) return null;
+  const t = wolfTotals(players, holes);
+  const rows = players.map((p) => p.name).sort((a, b) => t[b] - t[a]);
+  const wolfOn = !!(g.games && g.games.wolf);
+  const snakeOn = !!(g.games && g.games.snake);
+  return (
+    <div style={box}>
+      <div style={eyebrow}>Card</div>
+      <div className="scroll" style={{ overflowX: "auto" }}>
+        <table style={{ fontSize: 14, color: C.cream, width: "100%" }}>
+          <thead>
+            <tr style={{ color: C.tan }}>
+              <th style={{ textAlign: "left", padding: "6px 8px", fontWeight: 400, position: "sticky", left: 0, background: C.card }}>Player</th>
+              {holes.map((_, i) => (<th key={i} style={{ padding: "6px 7px", fontWeight: 400, color: (i + 1) >= (g.cashHole || 15) ? C.gold : C.tan }}>{i + 1}</th>))}
+              {wolfOn && <th style={{ padding: "6px 8px", color: C.gold }}>Pts</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((n, idx) => (
+              <tr key={n} style={{ borderTop: "1px solid " + C.line }}>
+                <td style={{ textAlign: "left", padding: "8px", fontWeight: idx === 0 ? 700 : 400, color: idx === 0 ? C.gold : C.cream, position: "sticky", left: 0, background: C.card }}>{n}</td>
+                {holes.map((h, i) => {
+                  const pts = ((h && h.wolf) || {})[n] || 0;
+                  const bit = snakeOn && ((h && h.snake) || []).indexOf(n) >= 0;
+                  return (
+                    <td key={i} style={{ padding: "8px 7px", textAlign: "center", color: pts ? C.cream : C.dim, background: bit ? "rgba(224,138,122,0.16)" : "transparent" }}>
+                      {wolfOn ? (pts || "\u00b7") : (bit ? "3" : "\u00b7")}
+                    </td>
+                  );
+                })}
+                {wolfOn && <td style={{ padding: "8px", textAlign: "center", fontWeight: 700, color: idx === 0 ? C.gold : C.cream }}>{t[n]}</td>}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {snakeOn && <div style={{ fontSize: 11, color: C.sage, marginTop: 8 }}>Shaded cell means a three putt on that hole.</div>}
+    </div>
+  );
+}
+
+/* ---------- settle up ---------- */
+function Settle({ g, onBack, backLabel }) {
+  const players = g.players || [];
+  const [who, setWho] = useState(players.length ? players[0].name : "");
+  const t = wolfTotals(players, g.holes);
+  const st = snakeState(players, g.holes, g.snakeStake || 10, g.snakeGrow || "putt");
+  const raw = [].concat(
+    g.games && g.games.wolf ? wolfDebts(players, t) : [],
+    g.games && g.games.snake ? snakeDebts(players, st, g.snakePayout || "split") : []
+  );
+  const net = netDebts(raw);
+  const pos = netPositions(players, net);
+  const rows = players.map((p) => p.name).sort((a, b) => pos[b] - pos[a]);
+  const me = players.find((p) => p.name === who);
+  const owedToMe = net.filter((d) => d.to === who);
+  const iOwe = net.filter((d) => d.from === who);
+  const note = "Golf " + (g.id || "") + " " + new Date(g.ts || Date.now()).toLocaleDateString();
+
+  function reqText(d) {
+    return "You owe me " + money(d.amt) + " from golf today. Venmo request: " + venmoLink(me && me.venmo, d.amt, note);
+  }
+
+  return (
+    <div>
+      <div style={box}>
+        <div style={eyebrow}>Final tally</div>
+        {rows.map((n, i) => (
+          <div key={n} style={{ display: "flex", alignItems: "center", padding: "11px 0", borderBottom: i < rows.length - 1 ? "1px solid " + C.line : "none" }}>
+            <span style={{ flex: 1, fontSize: 20, color: C.cream }}>{n}</span>
+            {g.games && g.games.wolf && <span style={{ fontSize: 13, color: C.sage, marginRight: 14 }}>{t[n]} pts</span>}
+            <span style={{ fontSize: 21, fontWeight: 700, color: pos[n] > 0 ? C.green : pos[n] < 0 ? C.red : C.sage }}>
+              {pos[n] > 0 ? "+" : ""}{money(pos[n])}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      <div style={box}>
+        <div style={eyebrow}>Who pays who</div>
+        {!net.length && <div style={{ fontSize: 15, color: C.sage }}>Everybody is square. Rare.</div>}
+        {net.map((d, i) => (
+          <div key={i} style={{ display: "flex", alignItems: "center", padding: "9px 0", borderBottom: i < net.length - 1 ? "1px solid " + C.line : "none", fontSize: 16 }}>
+            <span style={{ flex: 1, color: C.cream }}><b style={{ color: C.red }}>{d.from}</b> pays <b style={{ color: C.green }}>{d.to}</b></span>
+            <span style={{ fontWeight: 700, color: C.gold }}>{money(d.amt)}</span>
+          </div>
+        ))}
+      </div>
+
+      <div style={box}>
+        <div style={eyebrow}>Collect your money</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
+          {players.map((p) => (<Chip key={p.name} label={p.name} on={p.name === who} onClick={() => setWho(p.name)} />))}
+        </div>
+
+        {!owedToMe.length && !iOwe.length && <div style={{ fontSize: 15, color: C.sage }}>{who} is even with everybody.</div>}
+
+        {owedToMe.map((d, i) => {
+          const from = players.find((x) => x.name === d.from) || {};
+          return (
+            <div key={i} style={{ padding: "12px 0", borderTop: i ? "1px solid " + C.line : "none" }}>
+              <div style={{ fontSize: 17, color: C.cream, marginBottom: 8 }}>
+                {d.from} owes you <b style={{ color: C.gold }}>{money(d.amt)}</b>
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <a href={venmoLink(me && me.venmo, d.amt, note)} target="_blank" rel="noreferrer"
+                   style={{ ...solid, textDecoration: "none", display: "inline-block", background: "#008CFF", color: "#fff", fontSize: 15 }}>
+                  Request on Venmo
+                </a>
+                {from.phone
+                  ? <a href={smsLink(from.phone, reqText(d))} style={{ ...ghost, textDecoration: "none", display: "inline-block", color: C.cream }}>Text {d.from}</a>
+                  : <span style={{ fontSize: 12, color: C.sage, alignSelf: "center" }}>Add {d.from}'s number to text them</span>}
+              </div>
+            </div>
+          );
+        })}
+
+        {iOwe.length > 0 && (
+          <div style={{ marginTop: 14, paddingTop: 14, borderTop: "1px solid " + C.line }}>
+            <div style={{ fontSize: 13, color: C.tan, marginBottom: 8 }}>{who} owes out</div>
+            {iOwe.map((d, i) => {
+              const to = players.find((x) => x.name === d.to) || {};
+              return (
+                <div key={i} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0", fontSize: 16 }}>
+                  <span style={{ flex: 1, color: C.cream }}>{d.to}</span>
+                  <span style={{ color: C.red, fontWeight: 700 }}>{money(d.amt)}</span>
+                  <a href={venmoLink(to.venmo, d.amt, note).replace("txn=charge", "txn=pay")} target="_blank" rel="noreferrer"
+                     style={{ ...ghost, textDecoration: "none", padding: "6px 12px", fontSize: 14, color: C.cream }}>Pay</a>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {onBack && <button onClick={onBack} style={{ ...ghost, width: "100%" }}>{backLabel || "Back to the card"}</button>}
+    </div>
+  );
+}
+
+/* ---------- setup ---------- */
+function Setup({ onCreate, onCancel }) {
+  const roster = getRoster();
+  const recent = roster.slice().sort((a, b) => (b.last || 0) - (a.last || 0)).slice(0, 8);
+  const frequent = roster.slice().sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 8);
+  const prefs = readJSON(PREFKEY, {});
+
+  const [wolf, setWolf] = useState(prefs.wolf !== false);
+  const [snake, setSnake] = useState(prefs.snake !== false);
+  const [names, setNames] = useState([]);
+  const [typed, setTyped] = useState("");
+  const [code, setCode] = useState("");
+  const [stake, setStake] = useState(prefs.snakeStake || 10);
+  const [grow, setGrow] = useState(prefs.snakeGrow || "putt");
+  const [payout, setPayout] = useState(prefs.snakePayout || "split");
+  const [totalHoles, setTotalHoles] = useState(prefs.totalHoles || 18);
+  const [cashHole, setCashHole] = useState(prefs.cashHole || 15);
+  const [details, setDetails] = useState(false);
+  const [contact, setContact] = useState({});
+
+  function toggleName(n) {
+    setNames(names.indexOf(n) >= 0 ? names.filter((x) => x !== n) : names.concat([n]));
+  }
+  function addTyped() {
+    const n = typed.trim();
+    if (!n || names.some((x) => x.toLowerCase() === n.toLowerCase())) { setTyped(""); return; }
+    setNames(names.concat([n])); setTyped("");
+  }
+  function go() {
+    if (!names.length || (!wolf && !snake)) return;
+    const players = names.map((n) => {
+      const r = roster.find((x) => x.name.toLowerCase() === n.toLowerCase()) || {};
+      const c = contact[n] || {};
+      return { name: n, venmo: (c.venmo !== undefined ? c.venmo : r.venmo) || "", phone: (c.phone !== undefined ? c.phone : r.phone) || "" };
+    });
+    writeJSON(PREFKEY, { wolf, snake, snakeStake: Number(stake) || 10, snakeGrow: grow, snakePayout: payout, totalHoles: Number(totalHoles) || 18, cashHole: Number(cashHole) || 15 });
+    bumpRoster(players);
+    onCreate({
+      id: cleanCode(code) || ("g" + Date.now().toString(36).slice(-5)),
+      games: { wolf: wolf, snake: snake },
+      players: players,
+      order: players.map((p) => p.name),
+      cashOrder: null,
+      holes: [],
+      snakeStake: Number(stake) || 10,
+      snakeGrow: grow,
+      snakePayout: payout,
+      totalHoles: Number(totalHoles) || 18,
+      cashHole: Number(cashHole) || 15,
+      done: false,
+    });
+  }
+
+  const chipNames = [];
+  recent.concat(frequent).forEach((r) => { if (chipNames.indexOf(r.name) < 0) chipNames.push(r.name); });
+
+  return (
+    <div>
+      <div style={box}>
+        <div style={eyebrow}>What are we playing</div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <Chip label="Wolf" on={wolf} onClick={() => setWolf(!wolf)} />
+          <Chip label="Snake" on={snake} onClick={() => setSnake(!snake)} />
+        </div>
+        {!wolf && !snake && <div style={{ fontSize: 13, color: C.red, marginTop: 10 }}>Pick at least one.</div>}
+      </div>
+
+      <div style={box}>
+        <div style={eyebrow}>Who is playing</div>
+        {chipNames.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+            {chipNames.map((n) => (<Chip key={n} label={n} on={names.indexOf(n) >= 0} onClick={() => toggleName(n)} />))}
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 8 }}>
+          <input value={typed} placeholder="add a name" onChange={(e) => setTyped(e.target.value)}
+                 onKeyDown={(e) => e.key === "Enter" && addTyped()} style={{ ...inp, flex: 1 }} />
+          <button onClick={addTyped} style={{ ...solid, background: C.sage, color: C.bg }}>Add</button>
+        </div>
+        {names.length > 0 && (
+          <div style={{ marginTop: 14 }}>
+            <div style={{ fontSize: 12, color: C.tan, marginBottom: 8 }}>Tee order, first name hits first. Tap to drop.</div>
+            {names.map((n, i) => (
+              <div key={n} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0" }}>
+                <span style={{ width: 22, color: C.sage, fontSize: 14 }}>{i + 1}</span>
+                <span style={{ flex: 1, fontSize: 18, color: C.cream }}>{n}</span>
+                <button onClick={() => i > 0 && setNames(names.map((x, j) => j === i - 1 ? names[i] : j === i ? names[i - 1] : x))} style={{ ...link, fontSize: 18, color: i > 0 ? C.sage : C.dim }}>&uarr;</button>
+                <button onClick={() => toggleName(n)} style={{ ...link, color: C.red, fontSize: 18 }}>&times;</button>
+              </div>
+            ))}
+            <button onClick={() => setDetails(!details)} style={{ ...link, marginTop: 8 }}>{details ? "hide" : "add"} venmo and phone numbers</button>
+            {details && names.map((n) => {
+              const r = roster.find((x) => x.name.toLowerCase() === n.toLowerCase()) || {};
+              const c = contact[n] || {};
+              return (
+                <div key={n} style={{ marginTop: 10 }}>
+                  <div style={{ fontSize: 13, color: C.tan, marginBottom: 4 }}>{n}</div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input placeholder="venmo handle" defaultValue={c.venmo !== undefined ? c.venmo : (r.venmo || "")}
+                           onChange={(e) => setContact({ ...contact, [n]: { ...c, venmo: e.target.value } })} style={{ ...inp, flex: 1, fontSize: 15 }} />
+                    <input placeholder="phone" inputMode="tel" defaultValue={c.phone !== undefined ? c.phone : (r.phone || "")}
+                           onChange={(e) => setContact({ ...contact, [n]: { ...c, phone: e.target.value } })} style={{ ...inp, flex: 1, fontSize: 15 }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div style={box}>
+        <div style={eyebrow}>Rules</div>
+        <div style={{ display: "flex", gap: 10, marginBottom: 12 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 12, color: C.sage, marginBottom: 4 }}>Holes</div>
+            <input type="number" inputMode="numeric" value={totalHoles} onChange={(e) => setTotalHoles(e.target.value)} style={{ ...inp, width: "100%" }} />
+          </div>
+          {wolf && (
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 12, color: C.sage, marginBottom: 4 }}>Cash alley starts</div>
+              <input type="number" inputMode="numeric" value={cashHole} onChange={(e) => setCashHole(e.target.value)} style={{ ...inp, width: "100%" }} />
+            </div>
+          )}
+        </div>
+        {snake && (
+          <div>
+            <div style={{ fontSize: 12, color: C.sage, marginBottom: 4 }}>Snake stake</div>
+            <div style={{ position: "relative", width: 110, marginBottom: 12 }}>
+              <span style={{ position: "absolute", left: 11, top: "50%", transform: "translateY(-50%)", fontSize: 16, color: C.tan, pointerEvents: "none" }}>$</span>
+              <input type="number" inputMode="numeric" value={stake} onChange={(e) => setStake(e.target.value)}
+                     style={{ ...inp, width: "100%", paddingLeft: 24 }} />
+            </div>
+            <div style={{ fontSize: 12, color: C.sage, marginBottom: 6 }}>Bag grows</div>
+            <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+              <Chip label="Every three putt" on={grow === "putt"} onClick={() => setGrow("putt")} />
+              <Chip label="Once per hole" on={grow === "hole"} onClick={() => setGrow("hole")} />
+            </div>
+            <div style={{ fontSize: 12, color: C.sage, marginBottom: 6 }}>Loser pays</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <Chip label="Bag split among the rest" on={payout === "split"} onClick={() => setPayout("split")} />
+              <Chip label="Full bag to each" on={payout === "each"} onClick={() => setPayout("each")} />
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div style={box}>
+        <div style={eyebrow}>Room name</div>
+        <input value={code} placeholder="saturday" onChange={(e) => setCode(e.target.value)} style={{ ...inp, width: "100%" }} />
+        <div style={{ fontSize: 12, color: C.sage, marginTop: 8 }}>Anybody with this name can watch the card live. Leave it blank and we will make one up.</div>
+      </div>
+
+      <div style={{ display: "flex", gap: 10 }}>
+        <button onClick={onCancel} style={{ ...ghost, flex: 1 }}>Cancel</button>
+        <button onClick={go} disabled={!names.length || (!wolf && !snake)}
+                style={{ ...solid, flex: 2, padding: 14, opacity: (!names.length || (!wolf && !snake)) ? 0.4 : 1 }}>Start the round</button>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- hole entry (scorekeeper only) ---------- */
+function HoleEntry({ g, onSave }) {
+  const hole = (g.holes || []).length + 1;
+  const players = g.players || [];
+  const [pts, setPts] = useState({});
+  const [snk, setSnk] = useState({});
+  const wolfName = wolfFor(g, hole);
+  const wolfOn = !!(g.games && g.games.wolf);
+  const snakeOn = !!(g.games && g.games.snake);
+
+  useEffect(() => { setPts({}); setSnk({}); }, [hole]);
+
+  function save() {
+    const w = {};
+    players.forEach((p) => { const v = parseInt(pts[p.name], 10); if (!isNaN(v) && v > 0) w[p.name] = v; });
+    const s = players.map((p) => p.name).filter((n) => snk[n]);
+    onSave({ wolf: w, snake: s });
+  }
+
+  return (
+    <div style={box}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 12 }}>
+        <div style={{ fontSize: 26, color: "#f7f2e6", fontWeight: 700 }}>Hole {hole}</div>
+        {wolfOn && wolfName && <div style={{ fontSize: 13, color: C.tan }}>Wolf is <b style={{ color: C.gold }}>{wolfName}</b></div>}
+      </div>
+
+      {players.map((p) => (
+        <div key={p.name} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0", borderBottom: "1px solid " + C.line }}>
+          <span style={{ flex: 1, fontSize: 19, color: p.name === wolfName && wolfOn ? C.gold : C.cream }}>{p.name}</span>
+          {snakeOn && (
+            <button onClick={() => setSnk({ ...snk, [p.name]: !snk[p.name] })}
+                    style={{ padding: "7px 11px", borderRadius: 9, fontSize: 13, cursor: "pointer", letterSpacing: "0.04em",
+                             border: "1px solid " + (snk[p.name] ? C.red : C.border),
+                             background: snk[p.name] ? C.red : "transparent", color: snk[p.name] ? "#2a0f0b" : C.sage, fontWeight: snk[p.name] ? 700 : 400 }}>
+              3 putt
+            </button>
+          )}
+          {wolfOn && (
+            <input type="number" inputMode="numeric" value={pts[p.name] || ""} placeholder="0"
+                   onChange={(e) => setPts({ ...pts, [p.name]: e.target.value })}
+                   style={{ ...inp, width: 78, fontSize: 21, textAlign: "center", padding: "8px 4px" }} />
+          )}
+        </div>
+      ))}
+
+      {wolfOn && <div style={{ fontSize: 11, color: C.sage, marginTop: 10 }}>Only points won get entered. Zeros and blanks add nothing.</div>}
+
+      <button onClick={save} style={{ ...solid, width: "100%", marginTop: 12, padding: 14, fontSize: 18 }}>
+        Save hole {hole}
+      </button>
+    </div>
+  );
+}
+
+/* ---------- cash alley order picker ---------- */
+function OrderPicker({ g, onSet, onSkip }) {
+  const players = g.players || [];
+  const t = wolfTotals(players, g.holes);
+  const tied = lowestTied(g);
+  const chooser = tied[0];
+  const [order, setOrder] = useState([]);
+  return (
+    <div style={{ ...box, borderColor: C.gold }}>
+      <div style={{ ...eyebrow, color: C.gold }}>Set the cash alley order</div>
+      <div style={{ fontSize: 15, color: C.cream, marginBottom: 12, lineHeight: 1.45 }}>
+        {tied.length > 1
+          ? <span><b style={{ color: C.gold }}>{tied.join(" and ")}</b> are tied for lowest. Settle who is wolf, then tap names in the order they tee off.</span>
+          : <span><b style={{ color: C.gold }}>{chooser}</b> is lowest, so {chooser} is the wolf and picks. Tap names in the order they tee off, wolf first.</span>}
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+        {players.map((p) => (
+          <Chip key={p.name} label={order.indexOf(p.name) >= 0 ? (order.indexOf(p.name) + 1) + ". " + p.name : p.name}
+                on={order.indexOf(p.name) >= 0}
+                onClick={() => setOrder(order.indexOf(p.name) >= 0 ? order.filter((x) => x !== p.name) : order.concat([p.name]))} />
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 10 }}>
+        <button onClick={onSkip} style={{ ...ghost, flex: 1 }}>Keep same order</button>
+        <button onClick={() => onSet(order)} disabled={order.length !== players.length}
+                style={{ ...solid, flex: 1, opacity: order.length !== players.length ? 0.4 : 1 }}>Lock it in</button>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- app ---------- */
+function App() {
+  const [room, setRoom] = useState(() => { try { return localStorage.getItem(ROOMKEY) || ""; } catch (e) { return ""; } });
+  const [g, setG] = useState(null);
+  const [screen, setScreen] = useState("home"); // home | setup | game | settle
+  const [joinCode, setJoinCode] = useState("");
+  const [active, setActive] = useState([]);
+  const [old, setOld] = useState([]);
+  const [oldOpen, setOldOpen] = useState(false);
+  const [oldLoading, setOldLoading] = useState(false);
+  const [synced, setSynced] = useState(false);
+  const [notify, setNotify] = useState(false);
+  const [comment, setComment] = useState("");
+  const [editPeople, setEditPeople] = useState(false);
+  const unsub = useRef(null);
+  const seenHoles = useRef(null);
+  const roomRef = useRef(room); roomRef.current = room;
+
+  const keeper = !!(g && g.keeper === ME);
+
+  /* subscribe to the room */
+  useEffect(() => {
+    if (unsub.current) { unsub.current(); unsub.current = null; }
+    setSynced(false); seenHoles.current = null;
+    if (!db || !room) { setG(null); return; }
+    const ref = db.collection(COL).doc(room);
+    const sub = ref.onSnapshot((snap) => {
+      if (!snap.exists) { setSynced(false); return; }
+      const d = snap.data();
+      const next = Object.assign({ id: room }, d);
+      setG(next);
+      setSynced(true);
+      setScreen((s) => (s === "settle" ? "settle" : "game"));
+      const n = (d.holes || []).length;
+      if (seenHoles.current !== null && n > seenHoles.current && d.keeper !== ME) fireNotice(next, n);
+      seenHoles.current = n;
+      if (typeof d.comment === "string") setComment(d.comment);
+    }, () => setSynced(false));
+    unsub.current = sub;
+    try { localStorage.setItem(ROOMKEY, room); } catch (e) {}
+    return () => sub();
+  }, [room]);
+
+  /* active games list */
+  useEffect(() => {
+    if (!db) return;
+    let u = null;
+    try {
+      u = db.collection(COL).where("ts", ">=", Date.now() - DAY).orderBy("ts", "desc")
+        .onSnapshot((snap) => setActive(snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))), () => {});
+    } catch (e) {}
+    return () => { if (u) u(); };
+  }, []);
+
+  function fireNotice(game, holeCount) {
+    if (!notify || !("Notification" in window) || Notification.permission !== "granted") return;
+    const t = wolfTotals(game.players, game.holes);
+    const rows = (game.players || []).map((p) => p.name).sort((a, b) => t[b] - t[a]);
+    const st = snakeState(game.players, game.holes, game.snakeStake || 10, game.snakeGrow || "putt");
+    let body = "";
+    if (game.games && game.games.wolf) body += rows.slice(0, 3).map((n) => n + " " + t[n]).join("  ");
+    if (game.games && game.games.snake && st.holders.length) body += (body ? "\n" : "") + "Bag " + money(st.bag) + " on " + st.holders.join(" and ");
+    try { new Notification("Hole " + holeCount + " is in", { body: body || "Card updated", tag: "golf-" + game.id, renotify: true }); } catch (e) {}
+  }
+
+  function askNotify() {
+    if (!("Notification" in window)) { alert("This browser does not do notifications. Add the app to your home screen and try again."); return; }
+    Notification.requestPermission().then((p) => setNotify(p === "granted"));
+  }
+
+  function push(patch) {
+    if (!db || !roomRef.current) return;
+    db.collection(COL).doc(roomRef.current).set(Object.assign({}, patch, { ts: Date.now() }), { merge: true }).catch(() => {});
+  }
+
+  function createGame(base) {
+    const code = base.id;
+    const doc = Object.assign({}, base, { keeper: ME, comment: "", ts: Date.now() });
+    delete doc.id;
+    if (db) db.collection(COL).doc(code).set(doc).catch(() => {});
+    setG(Object.assign({ id: code }, doc));
+    setRoom(code);
+    setScreen("game");
+  }
+
+  function saveHole(entry) {
+    if (!g) return;
+    const holes = (g.holes || []).concat([entry]);
+    const next = Object.assign({}, g, { holes: holes });
+    const line = caddieLine(next, holes.length);
+    setG(Object.assign({}, next, { comment: line }));
+    setComment(line);
+    push({ holes: holes, comment: line });
+  }
+  function undoHole() {
+    if (!g || !(g.holes || []).length) return;
+    const holes = g.holes.slice(0, -1);
+    setG(Object.assign({}, g, { holes: holes, comment: "" }));
+    setComment("");
+    push({ holes: holes, comment: "" });
+  }
+  function finish() {
+    if (!confirm("Finish the round and settle up?")) return;
+    push({ done: true });
+    setG(Object.assign({}, g, { done: true }));
+    setScreen("settle");
+  }
+  function setCashOrder(o) {
+    push({ cashOrder: o });
+    setG(Object.assign({}, g, { cashOrder: o }));
+  }
+  function reopen() { push({ done: false }); setG(Object.assign({}, g, { done: false })); setScreen("game"); }
+  function takeOver() { if (!confirm("Take over as scorekeeper?")) return; push({ keeper: ME }); }
+  function leave() { setRoom(""); setG(null); setScreen("home"); try { localStorage.removeItem(ROOMKEY); } catch (e) {} }
+  function updatePlayer(name, field, val) {
+    const players = (g.players || []).map((p) => p.name === name ? Object.assign({}, p, { [field]: val }) : p);
+    setG(Object.assign({}, g, { players: players }));
+    push({ players: players });
+    bumpRoster(players);
+  }
+
+  function openOld() {
+    setOldOpen(true);
+    if (!db) return;
+    setOldLoading(true);
+    db.collection(COL).orderBy("ts", "desc").limit(60).get()
+      .then((snap) => setOld(snap.docs.map((d) => Object.assign({ id: d.id }, d.data())).filter((x) => (x.holes || []).length)))
+      .catch(() => setOld([]))
+      .finally(() => setOldLoading(false));
+  }
+
+  const wrap = { minHeight: "100vh", color: C.cream, fontFamily: "Georgia, serif", padding: "22px 16px 60px" };
+  const inner = { maxWidth: 480, margin: "0 auto" };
+
+  const Header = ({ sub }) => (
+    <div style={{ marginBottom: 20 }}>
+      <div style={{ textAlign: "center", letterSpacing: "0.3em", fontSize: 11, color: C.tan, textTransform: "uppercase" }}>Scorekeeper</div>
+      <h1 style={{ textAlign: "center", fontSize: 40, margin: "2px 0 4px", color: "#f7f2e6", letterSpacing: "0.01em" }}>Wolf &amp; Snake</h1>
+      <div style={{ textAlign: "center", fontSize: 12, color: C.sage }}>{sub}</div>
+    </div>
+  );
+
+  /* ----- home ----- */
+  if (screen === "home" || (!g && screen !== "setup")) {
+    return (
+      <div style={wrap}>
+        <div style={inner}>
+          <Header sub="Money games for the group" />
+          {!SYNC && <div style={{ ...box, borderColor: C.red }}><div style={{ fontSize: 14, color: C.sage }}>Live sync is not loading. Check the connection and reload.</div></div>}
+
+          <button onClick={() => setScreen("setup")} style={{ ...solid, width: "100%", padding: 16, fontSize: 19, marginBottom: 14 }}>Start a new round</button>
+
+          <div style={box}>
+            <div style={eyebrow}>Join a round</div>
+            {active.length > 0 && (
+              <select value="" onChange={(e) => e.target.value && setRoom(e.target.value)} style={{ ...inp, width: "100%", marginBottom: 8 }}>
+                <option value="">Rounds going on now...</option>
+                {active.map((a) => (<option key={a.id} value={a.id}>{a.id} ({(a.holes || []).length} holes)</option>))}
+              </select>
+            )}
+            <div style={{ display: "flex", gap: 8 }}>
+              <input value={joinCode} placeholder="room name" onChange={(e) => setJoinCode(e.target.value)}
+                     onKeyDown={(e) => e.key === "Enter" && joinCode && setRoom(cleanCode(joinCode))} style={{ ...inp, flex: 1 }} />
+              <button onClick={() => joinCode && setRoom(cleanCode(joinCode))} style={solid}>Join</button>
+            </div>
+          </div>
+
+          <button onClick={openOld} style={{ ...ghost, width: "100%", color: C.tan }}>Past rounds</button>
+        </div>
+        {oldOpen && <OldModal old={old} loading={oldLoading} onClose={() => setOldOpen(false)} onPick={(id) => { setOldOpen(false); setRoom(id); }} />}
+      </div>
+    );
+  }
+
+  /* ----- setup ----- */
+  if (screen === "setup") {
+    return (
+      <div style={wrap}>
+        <div style={inner}>
+          <Header sub="New round" />
+          <Setup onCreate={createGame} onCancel={() => setScreen("home")} />
+        </div>
+      </div>
+    );
+  }
+
+  /* ----- in a room ----- */
+  const hole = (g.holes || []).length + 1;
+  const finished = !!g.done || hole > (g.totalHoles || 18);
+  const needOrder = keeper && !g.done && g.games && g.games.wolf && hole >= (g.cashHole || 15) && hole <= (g.totalHoles || 18) && !g.cashOrder;
+  const inCash = g.games && g.games.wolf && hole >= (g.cashHole || 15);
+
+  return (
+    <div style={wrap}>
+      <div style={inner}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <button onClick={leave} style={link}>&larr; leave</button>
+          <div style={{ fontSize: 12, color: synced ? C.green : C.sage }}>{synced ? "live" : "connecting..."}</div>
+        </div>
+        <div style={{ textAlign: "center", letterSpacing: "0.3em", fontSize: 11, color: C.tan, textTransform: "uppercase" }}>
+          {[g.games && g.games.wolf ? "Wolf" : null, g.games && g.games.snake ? "Snake" : null].filter(Boolean).join(" + ")}
+        </div>
+        <h1 style={{ textAlign: "center", fontSize: 36, margin: "2px 0 4px", color: "#f7f2e6" }}>{g.id}</h1>
+        <div style={{ textAlign: "center", fontSize: 12, color: C.sage, marginBottom: 16 }}>
+          {keeper ? "You are keeping score" : "Watching"} &nbsp;&middot;&nbsp; {(g.holes || []).length} of {g.totalHoles || 18} holes
+        </div>
+
+        <HoleStrip g={g} current={finished ? 0 : hole} />
+
+        {screen === "settle" || finished ? (
+          <div>
+            <Settle g={g}
+              onBack={keeper ? reopen : (finished ? null : () => setScreen("game"))}
+              backLabel={keeper ? "Reopen the round" : "Back to the card"} />
+          </div>
+        ) : (
+          <div>
+            {!keeper && (
+              <div style={{ ...box, borderColor: C.border, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <div style={{ fontSize: 13, color: C.sage }}>Watch only. Somebody else has the card.</div>
+                <button onClick={takeOver} style={{ ...ghost, padding: "7px 12px", fontSize: 13 }}>Take over</button>
+              </div>
+            )}
+
+            {!keeper && (
+              <button onClick={notify ? () => setNotify(false) : askNotify}
+                      style={{ ...ghost, width: "100%", marginBottom: 14, color: notify ? C.green : C.sage }}>
+                {notify ? "Alerts on. Tap to turn off." : "Alert me when a hole is posted"}
+              </button>
+            )}
+
+            {needOrder && <OrderPicker g={g} onSet={setCashOrder} onSkip={() => setCashOrder(g.order || [])} />}
+            {inCash && !needOrder && (
+              <div>
+                <CashAlley g={g} />
+                {keeper && (
+                  <div style={{ marginTop: -6, marginBottom: 14, textAlign: "right" }}>
+                    <button onClick={() => setCashOrder(null)} style={link}>change the order</button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {keeper && !needOrder && <HoleEntry g={g} onSave={saveHole} />}
+
+            {comment && (
+              <div style={{ ...box, borderColor: C.gold, borderLeft: "3px solid " + C.gold }}>
+                <div style={{ fontSize: 16, color: C.cream, fontStyle: "italic", lineHeight: 1.45 }}>{comment}</div>
+              </div>
+            )}
+
+            <Standings g={g} />
+            {g.games && g.games.snake && <SnakeBag g={g} />}
+            <History g={g} />
+
+            {keeper && (
+              <div>
+                <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
+                  <button onClick={undoHole} style={{ ...ghost, flex: 1 }}>Undo last hole</button>
+                  <button onClick={() => setEditPeople(!editPeople)} style={{ ...ghost, flex: 1 }}>{editPeople ? "Done" : "Edit players"}</button>
+                </div>
+                {editPeople && (
+                  <div style={box}>
+                    <div style={eyebrow}>Venmo and phone</div>
+                    {(g.players || []).map((p) => (
+                      <div key={p.name} style={{ marginBottom: 12 }}>
+                        <div style={{ fontSize: 14, color: C.tan, marginBottom: 4 }}>{p.name}</div>
+                        <div style={{ display: "flex", gap: 8 }}>
+                          <input placeholder="venmo handle" defaultValue={p.venmo || ""} onBlur={(e) => updatePlayer(p.name, "venmo", e.target.value)} style={{ ...inp, flex: 1, fontSize: 15 }} />
+                          <input placeholder="phone" inputMode="tel" defaultValue={p.phone || ""} onBlur={(e) => updatePlayer(p.name, "phone", e.target.value)} style={{ ...inp, flex: 1, fontSize: 15 }} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <button onClick={finish} style={{ ...solid, width: "100%", padding: 14 }}>Finish and settle up</button>
+              </div>
+            )}
+            {!keeper && (g.holes || []).length > 0 && (
+              <button onClick={() => setScreen("settle")} style={{ ...ghost, width: "100%" }}>See what everybody owes</button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function OldModal({ old, loading, onClose, onPick }) {
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(5,18,12,0.95)", overflowY: "auto", padding: "24px 16px", zIndex: 50 }}>
+      <div style={{ maxWidth: 480, margin: "0 auto" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18 }}>
+          <h2 style={{ fontSize: 24, margin: 0, color: "#f7f2e6" }}>Past rounds</h2>
+          <button onClick={onClose} style={link}>close</button>
+        </div>
+        {loading && <div style={{ color: C.sage, fontSize: 14 }}>Loading...</div>}
+        {!loading && !old.length && <div style={{ color: C.sage, fontSize: 14 }}>Nothing here yet. Play a round.</div>}
+        {old.map((x) => {
+          const t = wolfTotals(x.players, x.holes);
+          const st = snakeState(x.players, x.holes, x.snakeStake || 10, x.snakeGrow || "putt");
+          const debts = netDebts([].concat(
+            x.games && x.games.wolf ? wolfDebts(x.players, t) : [],
+            x.games && x.games.snake ? snakeDebts(x.players, st, x.snakePayout || "split") : []
+          ));
+          const pos = netPositions(x.players, debts);
+          const top = (x.players || []).map((p) => p.name).sort((a, b) => pos[b] - pos[a])[0];
+          return (
+            <div key={x.id} onClick={() => onPick(x.id)} style={{ background: C.card, border: "1px solid " + C.border, borderRadius: 12, padding: 14, marginBottom: 10, cursor: "pointer" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                <span style={{ fontSize: 18, color: "#f7f2e6", fontWeight: 700 }}>{x.id}</span>
+                <span style={{ fontSize: 12, color: C.sage }}>{fmtDate(x.ts)}</span>
+              </div>
+              <div style={{ fontSize: 13, color: C.tan, marginTop: 4 }}>
+                {(x.holes || []).length} holes{top ? "  \u00b7  " + top + " up " + money(pos[top] || 0) : ""}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
