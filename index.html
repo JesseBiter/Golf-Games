@@ -68,6 +68,12 @@ function money(n) {
   const v = Math.round((Math.abs(n) + Number.EPSILON) * 100) / 100;
   return (neg ? "-$" : "$") + (Number.isInteger(v) ? v : v.toFixed(2));
 }
+function dbMsg(e) {
+  const c = (e && (e.code || e.message)) || "";
+  if (/permission|insufficient/i.test(c)) return "Firebase is blocking this. The golfrooms security rule is not published yet.";
+  if (/unavailable|offline|network/i.test(c)) return "No connection to Firebase right now. Scores are safe on this phone.";
+  return "Firebase said: " + c;
+}
 function signed(n) { return (n > 0.004 ? "+" : "") + money(n); }
 function listNames(a) {
   if (!a || !a.length) return "";
@@ -98,6 +104,38 @@ function bumpRoster(players) {
   writeJSON(ROSTERKEY, r);
 }
 
+/* local list first, then anybody seen in past rounds on Firebase */
+function mergeRoster(local, cloud) {
+  const out = local.map((x) => Object.assign({}, x));
+  cloud.forEach((c) => {
+    const hit = out.find((x) => x.name.toLowerCase() === c.name.toLowerCase());
+    if (hit) {
+      hit.count = (hit.count || 0) + (c.count || 0);
+      hit.last = Math.max(hit.last || 0, c.last || 0);
+      if (!hit.venmo && c.venmo) hit.venmo = c.venmo;
+      if (!hit.phone && c.phone) hit.phone = c.phone;
+    } else out.push(Object.assign({}, c));
+  });
+  return out;
+}
+/* Add names we have seen without touching play counts. Safe to call on every sync. */
+function seedRoster(players) {
+  if (!players || !players.length) return;
+  const r = getRoster();
+  let changed = false;
+  players.forEach((p) => {
+    if (!p || !p.name) return;
+    const hit = r.find((x) => x.name.toLowerCase() === p.name.toLowerCase());
+    if (hit) {
+      if (p.venmo && !hit.venmo) { hit.venmo = p.venmo; changed = true; }
+      if (p.phone && !hit.phone) { hit.phone = p.phone; changed = true; }
+    } else {
+      r.push({ name: p.name, venmo: p.venmo || "", phone: p.phone || "", count: 1, last: Date.now() });
+      changed = true;
+    }
+  });
+  if (changed) writeJSON(ROSTERKEY, r);
+}
 function renameRoster(oldName, newName) {
   if (!oldName || !newName || oldName === newName) return;
   const r = getRoster();
@@ -838,8 +876,8 @@ function Settle({ g, onBack, backLabel }) {
 }
 
 /* ---------- setup ---------- */
-function Setup({ onCreate, onCancel }) {
-  const roster = getRoster();
+function Setup({ onCreate, onCancel, cloud }) {
+  const roster = mergeRoster(getRoster(), cloud || []);
   const recent = roster.slice().sort((a, b) => (b.last || 0) - (a.last || 0)).slice(0, 8);
   const frequent = roster.slice().sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 8);
   const prefs = readJSON(PREFKEY, {});
@@ -906,9 +944,13 @@ function Setup({ onCreate, onCancel }) {
 
       <div style={box}>
         <div style={eyebrow}>Who is playing</div>
-        {chipNames.length > 0 && (
+        {chipNames.length > 0 ? (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
             {chipNames.map((n) => (<Chip key={n} label={n} on={names.indexOf(n) >= 0} onClick={() => toggleName(n)} />))}
+          </div>
+        ) : (
+          <div style={{ fontSize: 13, color: C.sage, marginBottom: 12 }}>
+            No saved players yet. Type them in below and they will be here next time on every phone.
           </div>
         )}
         <div style={{ display: "flex", gap: 8 }}>
@@ -1065,6 +1107,8 @@ function App() {
   const [synced, setSynced] = useState(false);
   const [notify, setNotify] = useState(false);
   const [comment, setComment] = useState("");
+  const [dbErr, setDbErr] = useState("");
+  const [cloud, setCloud] = useState([]);
   const [draft, setDraft] = useState(null);
   const [editErr, setEditErr] = useState("");
   const unsub = useRef(null);
@@ -1084,6 +1128,7 @@ function App() {
       const d = snap.data();
       const next = Object.assign({ id: room }, d);
       setG(next);
+      seedRoster(d.players);
       setSynced(true);
       setScreen((s) => (s === "settle" ? "settle" : "game"));
       const n = (d.holes || []).length;
@@ -1102,9 +1147,33 @@ function App() {
     let u = null;
     try {
       u = db.collection(COL).where("ts", ">=", Date.now() - DAY).orderBy("ts", "desc")
-        .onSnapshot((snap) => setActive(snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))), () => {});
+        .onSnapshot((snap) => { setActive(snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))); setDbErr(""); },
+                    (e) => setDbErr(dbMsg(e)));
     } catch (e) {}
     return () => { if (u) u(); };
+  }, []);
+
+  /* Names live in Firebase too, so a new phone or browser still knows the group. */
+  useEffect(() => {
+    if (!db) return;
+    db.collection(COL).orderBy("ts", "desc").limit(40).get().then((snap) => {
+      const acc = {};
+      snap.docs.forEach((d) => {
+        const x = d.data() || {};
+        (x.players || []).forEach((p) => {
+          if (!p || !p.name) return;
+          const k = p.name.toLowerCase();
+          if (!acc[k]) acc[k] = { name: p.name, venmo: "", phone: "", count: 0, last: 0 };
+          acc[k].count++;
+          if ((x.ts || 0) > acc[k].last) { acc[k].last = x.ts || 0; acc[k].name = p.name; }
+          if (p.venmo) acc[k].venmo = p.venmo;
+          if (p.phone) acc[k].phone = p.phone;
+        });
+      });
+      const list = Object.keys(acc).map((k) => acc[k]);
+      setCloud(list);
+      seedRoster(list);
+    }).catch((e) => setDbErr(dbMsg(e)));
   }, []);
 
   function fireNotice(game, holeCount) {
@@ -1125,14 +1194,16 @@ function App() {
 
   function push(patch) {
     if (!db || !roomRef.current) return;
-    db.collection(COL).doc(roomRef.current).set(Object.assign({}, patch, { ts: Date.now() }), { merge: true }).catch(() => {});
+    db.collection(COL).doc(roomRef.current).set(Object.assign({}, patch, { ts: Date.now() }), { merge: true })
+      .then(() => setDbErr(""))
+      .catch((e) => setDbErr(dbMsg(e)));
   }
 
   function createGame(base) {
     const code = base.id;
     const doc = Object.assign({}, base, { keeper: ME, comment: "", ts: Date.now() });
     delete doc.id;
-    if (db) db.collection(COL).doc(code).set(doc).catch(() => {});
+    if (db) db.collection(COL).doc(code).set(doc).then(() => setDbErr("")).catch((e) => setDbErr(dbMsg(e)));
     setG(Object.assign({ id: code }, doc));
     setRoom(code);
     setScreen("game");
@@ -1207,8 +1278,8 @@ function App() {
     if (!db) return;
     setOldLoading(true);
     db.collection(COL).orderBy("ts", "desc").limit(60).get()
-      .then((snap) => setOld(snap.docs.map((d) => Object.assign({ id: d.id }, d.data())).filter((x) => (x.holes || []).length)))
-      .catch(() => setOld([]))
+      .then((snap) => { setOld(snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))); setDbErr(""); })
+      .catch((e) => { setOld([]); setDbErr(dbMsg(e)); })
       .finally(() => setOldLoading(false));
   }
 
@@ -1229,22 +1300,39 @@ function App() {
       <div style={wrap}>
         <div style={inner}>
           <Header sub="Money games for the group" />
-          {!SYNC && <div style={{ ...box, borderColor: C.red }}><div style={{ fontSize: 14, color: C.sage }}>Live sync is not loading. Check the connection and reload.</div></div>}
+          {!SYNC && <div style={{ ...box, borderColor: C.red }}><div style={{ fontSize: 14, color: C.cream }}>Live sync is not loading. Check the connection and reload.</div></div>}
+          {dbErr && (
+            <div style={{ ...box, borderColor: C.red, borderLeft: "3px solid " + C.red }}>
+              <div style={{ fontSize: 14, color: C.cream, lineHeight: 1.45 }}>{dbErr}</div>
+            </div>
+          )}
 
           <button onClick={() => setScreen("setup")} style={{ ...solid, width: "100%", padding: 16, fontSize: 19, marginBottom: 14 }}>Start a new round</button>
 
           <div style={box}>
-            <div style={eyebrow}>Join a round</div>
+            <div style={eyebrow}>Join or pick up a round</div>
             {active.length > 0 && (
-              <select value="" onChange={(e) => e.target.value && setRoom(e.target.value)} style={{ ...inp, width: "100%", marginBottom: 8 }}>
-                <option value="">Rounds going on now...</option>
-                {active.map((a) => (<option key={a.id} value={a.id}>{a.id} ({(a.holes || []).length} holes)</option>))}
-              </select>
+              <div style={{ marginBottom: 12 }}>
+                {active.slice(0, 5).map((a) => (
+                  <div key={a.id} onClick={() => setRoom(a.id)}
+                       style={{ display: "flex", alignItems: "center", justifyContent: "space-between",
+                                padding: "10px 12px", marginBottom: 6, borderRadius: 10, cursor: "pointer",
+                                background: C.line, border: "1px solid " + C.border }}>
+                    <span style={{ fontSize: 17, color: "#f7f2e6", fontWeight: 700 }}>{a.id}</span>
+                    <span style={{ fontSize: 12, color: C.tan }}>
+                      {(a.holes || []).length} hole{(a.holes || []).length === 1 ? "" : "s"} &middot; {fmtDate(a.ts)}
+                    </span>
+                  </div>
+                ))}
+              </div>
             )}
             <div style={{ display: "flex", gap: 8 }}>
               <input value={joinCode} placeholder="room name" onChange={(e) => setJoinCode(e.target.value)}
                      onKeyDown={(e) => e.key === "Enter" && joinCode && setRoom(cleanCode(joinCode))} style={{ ...inp, flex: 1 }} />
               <button onClick={() => joinCode && setRoom(cleanCode(joinCode))} style={solid}>Join</button>
+            </div>
+            <div style={{ fontSize: 11, color: C.sage, marginTop: 8 }}>
+              Anything older than a day is under Past rounds. Tap it to pick right back up.
             </div>
           </div>
 
@@ -1261,7 +1349,7 @@ function App() {
       <div style={wrap}>
         <div style={inner}>
           <Header sub="New round" />
-          <Setup onCreate={createGame} onCancel={() => setScreen("home")} />
+          <Setup onCreate={createGame} onCancel={() => setScreen("home")} cloud={cloud} />
         </div>
       </div>
     );
@@ -1398,7 +1486,9 @@ function OldModal({ old, loading, onClose, onPick }) {
                 <span style={{ fontSize: 12, color: C.sage }}>{fmtDate(x.ts)}</span>
               </div>
               <div style={{ fontSize: 13, color: C.tan, marginTop: 4 }}>
-                {(x.holes || []).length} holes{top ? "  \u00b7  " + top + " up " + money(pos[top] || 0) : ""}
+                {(x.holes || []).length === 0
+                  ? "started, no holes entered  \u00b7  " + listNames((x.players || []).map((pp) => pp.name))
+                  : (x.holes || []).length + " holes" + (top && pos[top] > 0 ? "  \u00b7  " + top + " up " + money(pos[top]) : "")}
               </div>
             </div>
           );
