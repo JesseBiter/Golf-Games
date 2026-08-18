@@ -29,11 +29,12 @@
 const { useState, useEffect, useRef } = React;
 
 /* ---------- constants ---------- */
-const VERSION = "v7";
+const VERSION = "v9";
 const COL = "golfrooms";
 const DEVKEY = "golf-device";
 const ROOMKEY = "golf-room";
 const ROSTERKEY = "golf-roster";
+const HIDEKEY = "golf-hidden";
 const PREFKEY = "golf-prefs";
 const DAY = 24 * 60 * 60 * 1000;
 const C = {
@@ -74,6 +75,9 @@ function dbMsg(e) {
   if (/permission|insufficient/i.test(c)) return "Firebase is blocking this. The golfrooms security rule is not published yet.";
   if (/unavailable|offline|network/i.test(c)) return "No connection to Firebase right now. Scores are safe on this phone.";
   return "Firebase said: " + c;
+}
+function move(arr, from, to) {
+  const a = arr.slice(); const it = a.splice(from, 1)[0]; a.splice(to, 0, it); return a;
 }
 function signed(n) { return (n > 0.004 ? "+" : "") + money(n); }
 function listNames(a) {
@@ -119,13 +123,28 @@ function mergeRoster(local, cloud) {
   });
   return out;
 }
+/* Names Jesse has removed from the saved list. Kept separately so a
+   cloud refresh cannot quietly bring them back. */
+function getHidden() { return readJSON(HIDEKEY, []); }
+function isHidden(name) { return getHidden().indexOf((name || "").toLowerCase()) >= 0; }
+function hideName(name) {
+  const h = getHidden(); const k = (name || "").toLowerCase();
+  if (h.indexOf(k) < 0) { h.push(k); writeJSON(HIDEKEY, h); }
+  const r = getRoster().filter((x) => x.name.toLowerCase() !== k);
+  writeJSON(ROSTERKEY, r);
+  return h;
+}
+function unhideAll() { writeJSON(HIDEKEY, []); return []; }
+
 /* Add names we have seen without touching play counts. Safe to call on every sync. */
 function seedRoster(players) {
   if (!players || !players.length) return;
   const r = getRoster();
   let changed = false;
+  const hid = getHidden();
   players.forEach((p) => {
     if (!p || !p.name) return;
+    if (hid.indexOf(p.name.toLowerCase()) >= 0) return;
     const hit = r.find((x) => x.name.toLowerCase() === p.name.toLowerCase());
     if (hit) {
       if (p.venmo && !hit.venmo) { hit.venmo = p.venmo; changed = true; }
@@ -245,6 +264,35 @@ function wolfFor(g, hole) {
   const order = g.order || [];
   if (!order.length) return null;
   return order[(((hole - 1) % order.length) + order.length) % order.length];
+}
+
+/* ---------- editing a stored round ---------- */
+function stripPlayerFrom(r, name) {
+  const holes = (r.holes || []).map((h) => {
+    const w = {};
+    Object.keys((h && h.wolf) || {}).forEach((n) => { if (n !== name) w[n] = h.wolf[n]; });
+    return { wolf: w, snake: (((h && h.snake) || []).filter((n) => n !== name)) };
+  });
+  return {
+    players: (r.players || []).filter((p) => p.name !== name),
+    holes: holes,
+    order: (r.order || []).filter((n) => n !== name),
+    cashOrder: r.cashOrder ? r.cashOrder.filter((n) => n !== name) : r.cashOrder,
+  };
+}
+function renamePlayerIn(r, from, to) {
+  const ren = (n) => (n === from ? to : n);
+  const holes = (r.holes || []).map((h) => {
+    const w = {};
+    Object.keys((h && h.wolf) || {}).forEach((n) => { w[ren(n)] = h.wolf[n]; });
+    return { wolf: w, snake: (((h && h.snake) || []).map(ren)) };
+  });
+  return {
+    players: (r.players || []).map((p) => (p.name === from ? Object.assign({}, p, { name: to }) : p)),
+    holes: holes,
+    order: (r.order || []).map(ren),
+    cashOrder: r.cashOrder ? r.cashOrder.map(ren) : r.cashOrder,
+  };
 }
 
 /* ---------- caddie lines ---------- */
@@ -895,6 +943,8 @@ function Setup({ onCreate, onCancel, cloud }) {
   const [cashHole, setCashHole] = useState(prefs.cashHole || 15);
   const [details, setDetails] = useState(false);
   const [contact, setContact] = useState({});
+  const [hidden, setHidden] = useState(getHidden);
+  const [trim, setTrim] = useState(false);
 
   function toggleName(n) {
     setNames(names.indexOf(n) >= 0 ? names.filter((x) => x !== n) : names.concat([n]));
@@ -930,7 +980,15 @@ function Setup({ onCreate, onCancel, cloud }) {
   }
 
   const chipNames = [];
-  recent.concat(frequent).forEach((r) => { if (chipNames.indexOf(r.name) < 0) chipNames.push(r.name); });
+  recent.concat(frequent).forEach((r) => {
+    if (hidden.indexOf(r.name.toLowerCase()) >= 0) return;
+    if (chipNames.indexOf(r.name) < 0) chipNames.push(r.name);
+  });
+  function drop(n) {
+    setHidden(hideName(n).slice());
+    setNames(names.filter((x) => x !== n));
+    setTrim(chipNames.length > 1);
+  }
 
   return (
     <div>
@@ -944,15 +1002,39 @@ function Setup({ onCreate, onCancel, cloud }) {
       </div>
 
       <div style={box}>
-        <div style={eyebrow}>Who is playing</div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={eyebrow}>Who is playing</div>
+          {chipNames.length > 0 && (
+            <button onClick={() => setTrim(!trim)} style={{ ...link, marginBottom: 12 }}>
+              {trim ? "done" : "clean up list"}
+            </button>
+          )}
+        </div>
         {chipNames.length > 0 ? (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
-            {chipNames.map((n) => (<Chip key={n} label={n} on={names.indexOf(n) >= 0} onClick={() => toggleName(n)} />))}
+          <div>
+            {trim && <div style={{ fontSize: 12, color: C.tan, marginBottom: 8 }}>Tap the x to drop a name off the saved list. It stays off on this phone.</div>}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+              {chipNames.map((n) => (
+                trim
+                  ? <button key={n} onClick={() => drop(n)} style={{
+                      padding: "7px 11px 7px 13px", borderRadius: 999, cursor: "pointer", fontSize: 15,
+                      border: "1px solid " + C.red, background: "transparent", color: C.cream,
+                      display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      {n}<span style={{ color: C.red, fontSize: 17, lineHeight: 1 }}>&times;</span>
+                    </button>
+                  : <Chip key={n} label={n} on={names.indexOf(n) >= 0} onClick={() => toggleName(n)} />
+              ))}
+            </div>
           </div>
         ) : (
           <div style={{ fontSize: 13, color: C.sage, marginBottom: 12 }}>
             No saved players yet. Type them in below and they will be here next time on every phone.
           </div>
+        )}
+        {hidden.length > 0 && (
+          <button onClick={() => setHidden(unhideAll())} style={{ ...link, marginBottom: 10 }}>
+            bring back {hidden.length} hidden name{hidden.length === 1 ? "" : "s"}
+          </button>
         )}
         <div style={{ display: "flex", gap: 8 }}>
           <input value={typed} placeholder="add a name" onChange={(e) => setTyped(e.target.value)}
@@ -1109,6 +1191,10 @@ function App() {
   const [notify, setNotify] = useState(false);
   const [comment, setComment] = useState("");
   const [dbErr, setDbErr] = useState("");
+  const [rounds, setRounds] = useState([]);
+  const [roundsLoading, setRoundsLoading] = useState(false);
+  const [hidden, setHidden] = useState(getHidden);
+  const [busy, setBusy] = useState(false);
   const [cloud, setCloud] = useState([]);
   const [draft, setDraft] = useState(null);
   const [editErr, setEditErr] = useState("");
@@ -1240,10 +1326,13 @@ function App() {
     setDraft((g.players || []).map((p) => ({ orig: p.name, name: p.name, venmo: p.venmo || "", phone: p.phone || "" })));
   }
   function orig(name) { return (g.players || []).find((p) => p.name === name) || {}; }
-  const editDirty = !!draft && draft.some((d) => {
-    const o = orig(d.orig);
-    return d.name.trim() !== d.orig || d.venmo.trim() !== (o.venmo || "") || d.phone.trim() !== (o.phone || "");
-  });
+  const editDirty = !!draft && (
+    draft.map((d) => d.orig).join("|") !== (g.players || []).map((p) => p.name).join("|") ||
+    draft.some((d) => {
+      const o = orig(d.orig);
+      return d.name.trim() !== d.orig || d.venmo.trim() !== (o.venmo || "") || d.phone.trim() !== (o.phone || "");
+    })
+  );
 
   function savePlayers() {
     if (!draft) return;
@@ -1264,7 +1353,7 @@ function App() {
       Object.keys((h && h.wolf) || {}).forEach((n) => { w[ren(n)] = h.wolf[n]; });
       return { wolf: w, snake: (((h && h.snake) || []).map(ren)) };
     });
-    const order = (g.order || []).map(ren);
+    const order = players.map((p) => p.name);
     const cashOrder = g.cashOrder ? g.cashOrder.map(ren) : g.cashOrder;
     const patch = { players: players, holes: holes, order: order, cashOrder: cashOrder };
     setG(Object.assign({}, g, patch));
@@ -1274,14 +1363,88 @@ function App() {
     setDraft(null); setEditErr("");
   }
 
+  function loadRounds() {
+    if (!db) return Promise.resolve([]);
+    setRoundsLoading(true);
+    return db.collection(COL).orderBy("ts", "desc").limit(60).get()
+      .then((snap) => {
+        const rows = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()));
+        setRounds(rows); setDbErr("");
+        return rows;
+      })
+      .catch((e) => { setDbErr(dbMsg(e)); return []; })
+      .finally(() => setRoundsLoading(false));
+  }
+
+  function deleteRound(id) {
+    if (!db) return;
+    if (!confirm("Delete the round \"" + id + "\" for good? Everybody watching loses it too.")) return;
+    setBusy(true);
+    db.collection(COL).doc(id).delete()
+      .then(() => {
+        setDbErr("");
+        setOld((o) => o.filter((x) => x.id !== id));
+        setRounds((r) => r.filter((x) => x.id !== id));
+        if (roomRef.current === id) leave();
+      })
+      .catch((e) => setDbErr(dbMsg(e)))
+      .finally(() => setBusy(false));
+  }
+
+  /* Rename or delete a player everywhere Jesse is the one who started the round. */
+  function applyToMyRounds(name, transform, label) {
+    setBusy(true);
+    loadRounds().then((rows) => {
+      const mine = rows.filter((r) => r.keeper === ME && (r.players || []).some((p) => p.name === name));
+      if (!mine.length) { setBusy(false); alert("No rounds of yours have " + name + " in them."); return; }
+      const jobs = [];
+      let skipped = 0;
+      mine.forEach((r) => {
+        const patch = transform(r);
+        if (!patch) { skipped++; return; }
+        jobs.push(db.collection(COL).doc(r.id).set(patch, { merge: true }));
+      });
+      Promise.all(jobs)
+        .then(() => {
+          setDbErr("");
+          return loadRounds();
+        })
+        .then(() => {
+          alert(label + " in " + jobs.length + " round" + (jobs.length === 1 ? "" : "s") +
+                (skipped ? ". " + skipped + " skipped because that name was already in them." : "."));
+        })
+        .catch((e) => setDbErr(dbMsg(e)))
+        .finally(() => setBusy(false));
+    });
+  }
+
+  function renamePerson(name) {
+    const next = (prompt("New name for " + name, name) || "").trim();
+    if (!next || next === name) return;
+    applyToMyRounds(name, (r) => {
+      if ((r.players || []).some((p) => p.name === next)) return null;
+      return renamePlayerIn(r, name, next);
+    }, "Renamed to " + next);
+    renameRoster(name, next);
+    if (roomRef.current && g && (g.players || []).some((p) => p.name === name)) {
+      setG(Object.assign({}, g, renamePlayerIn(g, name, next)));
+    }
+  }
+
+  function removePerson(name) {
+    if (!confirm("Delete " + name + " out of every round you started? Their scores go with them.")) return;
+    applyToMyRounds(name, (r) => stripPlayerFrom(r, name), "Deleted " + name);
+    setHidden(hideName(name).slice());
+  }
+
+  function hidePerson(name) { setHidden(hideName(name).slice()); }
+  function showAllPeople() { setHidden(unhideAll()); }
+
   function openOld() {
     setOldOpen(true);
     if (!db) return;
     setOldLoading(true);
-    db.collection(COL).orderBy("ts", "desc").limit(60).get()
-      .then((snap) => { setOld(snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))); setDbErr(""); })
-      .catch((e) => { setOld([]); setDbErr(dbMsg(e)); })
-      .finally(() => setOldLoading(false));
+    loadRounds().then((rows) => setOld(rows)).finally(() => setOldLoading(false));
   }
 
   const wrap = { minHeight: "100vh", color: C.cream, fontFamily: "Georgia, serif", padding: "22px 16px 60px" };
@@ -1338,9 +1501,27 @@ function App() {
             </div>
           </div>
 
-          <button onClick={openOld} style={{ ...ghost, width: "100%", color: C.tan }}>Past rounds</button>
+          <div style={{ display: "flex", gap: 10 }}>
+            <button onClick={openOld} style={{ ...ghost, flex: 1, color: C.tan }}>Past rounds</button>
+            <button onClick={() => { setScreen("people"); loadRounds(); }} style={{ ...ghost, flex: 1, color: C.tan }}>Saved players</button>
+          </div>
         </div>
-        {oldOpen && <OldModal old={old} loading={oldLoading} onClose={() => setOldOpen(false)} onPick={(id) => { setOldOpen(false); setRoom(id); }} />}
+        {oldOpen && <OldModal old={old} loading={oldLoading} onClose={() => setOldOpen(false)} onPick={(id) => { setOldOpen(false); setRoom(id); }} onDelete={deleteRound} />}
+      </div>
+    );
+  }
+
+  /* ----- saved players ----- */
+  if (screen === "people") {
+    return (
+      <div style={wrap}>
+        <div style={inner}>
+          <Header sub="Saved players" />
+          {dbErr && <div style={{ ...box, borderColor: C.red }}><div style={{ fontSize: 14, color: C.cream }}>{dbErr}</div></div>}
+          <PeopleScreen rounds={rounds} loading={roundsLoading} hidden={hidden} busy={busy}
+            onRename={renamePerson} onRemove={removePerson} onHide={hidePerson}
+            onUnhideAll={showAllPeople} onBack={() => setScreen("home")} />
+        </div>
       </div>
     );
   }
@@ -1376,6 +1557,12 @@ function App() {
         <div style={{ textAlign: "center", fontSize: 12, color: C.sage, marginBottom: 16 }}>
           {keeper ? "You are keeping score" : "Watching"} &nbsp;&middot;&nbsp; {(g.holes || []).length} of {g.totalHoles || 18} holes
         </div>
+
+        {dbErr && (
+          <div style={{ ...box, borderColor: C.red, borderLeft: "3px solid " + C.red }}>
+            <div style={{ fontSize: 14, color: C.cream, lineHeight: 1.45 }}>{dbErr}</div>
+          </div>
+        )}
 
         <HoleStrip g={g} current={finished ? 0 : hole} />
 
@@ -1430,11 +1617,19 @@ function App() {
                       <div style={eyebrow}>Names, venmo and phone</div>
                       <button onClick={() => { setDraft(null); setEditErr(""); }} style={{ ...link, marginBottom: 12 }}>cancel</button>
                     </div>
+                    <div style={{ fontSize: 12, color: C.tan, marginBottom: 10 }}>This list is the tee order. Use the arrows to move people around.</div>
                     {draft.map((d, i) => (
                       <div key={d.orig} style={{ marginBottom: 14, paddingBottom: 14, borderBottom: i < draft.length - 1 ? "1px solid " + C.line : "none" }}>
-                        <input placeholder="full name" value={d.name}
-                               onChange={(e) => setDraft(draft.map((x, j) => j === i ? Object.assign({}, x, { name: e.target.value }) : x))}
-                               style={{ ...inp, width: "100%", fontSize: 18, marginBottom: 8 }} />
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                          <span style={{ width: 20, fontSize: 15, color: C.sage }}>{i + 1}</span>
+                          <input placeholder="full name" value={d.name}
+                                 onChange={(e) => setDraft(draft.map((x, j) => j === i ? Object.assign({}, x, { name: e.target.value }) : x))}
+                                 style={{ ...inp, flex: 1, fontSize: 18 }} />
+                          <button onClick={() => i > 0 && setDraft(move(draft, i, i - 1))}
+                                  style={{ ...link, fontSize: 20, color: i > 0 ? C.sage : C.dim, padding: "0 4px" }}>&uarr;</button>
+                          <button onClick={() => i < draft.length - 1 && setDraft(move(draft, i, i + 1))}
+                                  style={{ ...link, fontSize: 20, color: i < draft.length - 1 ? C.sage : C.dim, padding: "0 4px" }}>&darr;</button>
+                        </div>
                         <div style={{ display: "flex", gap: 8 }}>
                           <input placeholder="venmo handle" value={d.venmo}
                                  onChange={(e) => setDraft(draft.map((x, j) => j === i ? Object.assign({}, x, { venmo: e.target.value }) : x))}
@@ -1450,6 +1645,10 @@ function App() {
                   </div>
                 )}
                 <button onClick={finish} style={{ ...solid, width: "100%", padding: 14 }}>Finish and settle up</button>
+                <button onClick={() => deleteRound(g.id)} disabled={busy}
+                        style={{ ...ghost, width: "100%", marginTop: 10, color: C.red, borderColor: "#5a2020", opacity: busy ? 0.5 : 1 }}>
+                  Delete this round
+                </button>
               </div>
             )}
             {!keeper && (g.holes || []).length > 0 && (
@@ -1462,7 +1661,56 @@ function App() {
   );
 }
 
-function OldModal({ old, loading, onClose, onPick }) {
+function PeopleScreen({ rounds, loading, hidden, busy, onRename, onRemove, onHide, onUnhideAll, onBack }) {
+  const acc = {};
+  (rounds || []).forEach((r) => {
+    (r.players || []).forEach((p) => {
+      if (!p || !p.name) return;
+      const k = p.name;
+      if (!acc[k]) acc[k] = { name: k, rounds: 0, mine: 0, notMine: 0, holes: 0 };
+      acc[k].rounds++;
+      if (r.keeper === ME) acc[k].mine++; else acc[k].notMine++;
+      acc[k].holes += (r.holes || []).length;
+    });
+  });
+  const people = Object.keys(acc).map((k) => acc[k]).sort((a, b) => b.rounds - a.rounds || a.name.localeCompare(b.name));
+  return (
+    <div>
+      <button onClick={onBack} style={{ ...link, marginBottom: 12 }}>&larr; back</button>
+      <div style={box}>
+        <div style={eyebrow}>Saved players</div>
+        {loading && <div style={{ fontSize: 14, color: C.sage }}>Loading...</div>}
+        {!loading && !people.length && <div style={{ fontSize: 14, color: C.sage }}>No names saved yet.</div>}
+        {people.map((x, i) => (
+          <div key={x.name} style={{ padding: "12px 0", borderBottom: i < people.length - 1 ? "1px solid " + C.line : "none" }}>
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
+              <span style={{ fontSize: 19, color: C.cream }}>{x.name}</span>
+              <span style={{ fontSize: 12, color: C.sage }}>
+                {x.rounds} round{x.rounds === 1 ? "" : "s"}{x.notMine ? " \u00b7 " + x.notMine + " not yours" : ""}
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+              <button disabled={busy || !x.mine} onClick={() => onRename(x.name)}
+                      style={{ ...ghost, padding: "6px 12px", fontSize: 14, opacity: (busy || !x.mine) ? 0.35 : 1, color: C.cream }}>Rename</button>
+              <button disabled={busy || !x.mine} onClick={() => onRemove(x.name)}
+                      style={{ ...ghost, padding: "6px 12px", fontSize: 14, opacity: (busy || !x.mine) ? 0.35 : 1, color: C.red, borderColor: "#5a2020" }}>Delete</button>
+              {!x.mine && <button disabled={busy} onClick={() => onHide(x.name)} style={{ ...ghost, padding: "6px 12px", fontSize: 14 }}>Hide on this phone</button>}
+            </div>
+            {!x.mine && <div style={{ fontSize: 11, color: C.tan, marginTop: 6 }}>Somebody else started every round with this name, so only they can change it.</div>}
+          </div>
+        ))}
+        {hidden && hidden.length > 0 && (
+          <button onClick={onUnhideAll} style={{ ...link, marginTop: 12 }}>bring back {hidden.length} hidden name{hidden.length === 1 ? "" : "s"}</button>
+        )}
+      </div>
+      <div style={{ fontSize: 11, color: C.sage, lineHeight: 1.5 }}>
+        Rename changes the name in every round you started, scores and all, so it fixes it for everybody. Delete pulls the player out of those rounds completely.
+      </div>
+    </div>
+  );
+}
+
+function OldModal({ old, loading, onClose, onPick, onDelete }) {
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(5,18,12,0.95)", overflowY: "auto", padding: "24px 16px", zIndex: 50 }}>
       <div style={{ maxWidth: 480, margin: "0 auto" }}>
@@ -1482,12 +1730,15 @@ function OldModal({ old, loading, onClose, onPick }) {
           const pos = netPositions(x.players, debts);
           const top = (x.players || []).map((p) => p.name).sort((a, b) => pos[b] - pos[a])[0];
           return (
-            <div key={x.id} onClick={() => onPick(x.id)} style={{ background: C.card, border: "1px solid " + C.border, borderRadius: 12, padding: 14, marginBottom: 10, cursor: "pointer" }}>
+            <div key={x.id} style={{ background: C.card, border: "1px solid " + C.border, borderRadius: 12, padding: 14, marginBottom: 10 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-                <span style={{ fontSize: 18, color: "#f7f2e6", fontWeight: 700 }}>{x.id}</span>
-                <span style={{ fontSize: 12, color: C.sage }}>{fmtDate(x.ts)}</span>
+                <span onClick={() => onPick(x.id)} style={{ fontSize: 18, color: "#f7f2e6", fontWeight: 700, cursor: "pointer", flex: 1 }}>{x.id}</span>
+                <span style={{ fontSize: 12, color: C.sage, marginRight: 10 }}>{fmtDate(x.ts)}</span>
+                {x.keeper === ME && (
+                  <button onClick={() => onDelete(x.id)} style={{ background: "#5a2020", color: "#f4cccc", border: "none", borderRadius: 8, width: 26, height: 26, cursor: "pointer", fontSize: 15 }}>&times;</button>
+                )}
               </div>
-              <div style={{ fontSize: 13, color: C.tan, marginTop: 4 }}>
+              <div onClick={() => onPick(x.id)} style={{ fontSize: 13, color: C.tan, marginTop: 4, cursor: "pointer" }}>
                 {(x.holes || []).length === 0
                   ? "started, no holes entered  \u00b7  " + listNames((x.players || []).map((pp) => pp.name))
                   : (x.holes || []).length + " holes" + (top && pos[top] > 0 ? "  \u00b7  " + top + " up " + money(pos[top]) : "")}
