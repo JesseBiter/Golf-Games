@@ -29,6 +29,7 @@
 const { useState, useEffect, useRef } = React;
 
 /* ---------- constants ---------- */
+const VERSION = "v7";
 const COL = "golfrooms";
 const DEVKEY = "golf-device";
 const ROOMKEY = "golf-room";
@@ -1300,6 +1301,7 @@ function App() {
       <div style={wrap}>
         <div style={inner}>
           <Header sub="Money games for the group" />
+          <div style={{ textAlign: "center", fontSize: 11, color: C.dim, marginTop: -14, marginBottom: 18, letterSpacing: "0.1em" }}>{VERSION}</div>
           {!SYNC && <div style={{ ...box, borderColor: C.red }}><div style={{ fontSize: 14, color: C.cream }}>Live sync is not loading. Check the connection and reload.</div></div>}
           {dbErr && (
             <div style={{ ...box, borderColor: C.red, borderLeft: "3px solid " + C.red }}>
