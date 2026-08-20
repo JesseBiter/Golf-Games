@@ -29,7 +29,7 @@
 const { useState, useEffect, useRef } = React;
 
 /* ---------- constants ---------- */
-const VERSION = "v9";
+const VERSION = "v10";
 const COL = "golfrooms";
 const DEVKEY = "golf-device";
 const ROOMKEY = "golf-room";
@@ -345,7 +345,7 @@ function Chip({ label, on, onClick }) {
 }
 
 /* scorecard strip across the top */
-function HoleStrip({ g, current }) {
+function HoleStrip({ g, current, onPick }) {
   const total = g.totalHoles || 18;
   const holes = g.holes || [];
   const arr = [];
@@ -357,7 +357,8 @@ function HoleStrip({ g, current }) {
         const isNow = h === current;
         const snaked = played && ((holes[h - 1] || {}).snake || []).length > 0;
         return (
-          <div key={h} style={{
+          <div key={h} onClick={() => { if (onPick && h <= holes.length + 1) onPick(h); }} style={{
+            cursor: onPick && h <= holes.length + 1 ? "pointer" : "default",
             minWidth: 26, height: 30, borderRadius: 5, flex: "0 0 auto",
             display: "flex", alignItems: "center", justifyContent: "center",
             fontSize: 12, fontVariantNumeric: "tabular-nums",
@@ -480,7 +481,7 @@ function CashAlley({ g }) {
   );
 }
 
-function History({ g }) {
+function History({ g, detail }) {
   const players = g.players || [];
   const holes = g.holes || [];
   if (!holes.length) return null;
@@ -520,6 +521,31 @@ function History({ g }) {
         </table>
       </div>
       {snakeOn && <div style={{ fontSize: 11, color: C.sage, marginTop: 8 }}>Shaded cell means a three putt on that hole.</div>}
+      {detail && (
+        <div style={{ marginTop: 16, paddingTop: 16, borderTop: "1px solid " + C.line }}>
+          <div style={{ fontSize: 11, letterSpacing: "0.14em", textTransform: "uppercase", color: C.tan, marginBottom: 10 }}>Hole by hole</div>
+          {holes.map((h, i) => {
+            const w = (h && h.wolf) || {};
+            const winners = Object.keys(w).filter((n) => w[n] > 0).sort((a, b) => w[b] - w[a]);
+            const sn = ((h && h.snake) || []);
+            const cash = (i + 1) >= (g.cashHole || 15);
+            return (
+              <div key={i} style={{ display: "flex", gap: 10, padding: "8px 0", borderBottom: i < holes.length - 1 ? "1px solid " + C.line : "none" }}>
+                <span style={{ width: 32, fontSize: 15, color: cash ? C.gold : C.sage, fontWeight: 700 }}>{i + 1}</span>
+                <span style={{ flex: 1, fontSize: 15, color: C.cream, lineHeight: 1.5 }}>
+                  {wolfOn && (winners.length
+                    ? winners.map((n) => n + " " + w[n]).join(", ")
+                    : <span style={{ color: C.sage }}>no points</span>)}
+                  {snakeOn && sn.length > 0 && (
+                    <span style={{ color: C.red }}>{wolfOn ? "  \u00b7  " : ""}snake: {listNames(sn)}</span>
+                  )}
+                  {snakeOn && !sn.length && !wolfOn && <span style={{ color: C.sage }}>no three putts</span>}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -765,7 +791,7 @@ function PaysList({ list }) {
   );
 }
 
-function Settle({ g, onBack, backLabel }) {
+function Settle({ g, onBack, backLabel, onContact }) {
   const players = g.players || [];
   const names = players.map((p) => p.name);
   const [who, setWho] = useState(names.length ? names[0] : "");
@@ -794,6 +820,7 @@ function Settle({ g, onBack, backLabel }) {
   const note = "Golf " + (g.id || "") + " " + new Date(g.ts || Date.now()).toLocaleDateString();
   const summary = roundSummary(g);
   const both = wolfOn && snakeOn;
+  const [openContact, setOpenContact] = useState("");
 
   function reqText(d) {
     return "You owe me " + money(d.amt) + " from golf today. Pay me here: " +
@@ -872,6 +899,8 @@ function Settle({ g, onBack, backLabel }) {
         </div>
       </div>
 
+      <History g={g} detail={true} />
+
       <div style={box}>
         <div style={eyebrow}>Collect your money</div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
@@ -896,7 +925,21 @@ function Settle({ g, onBack, backLabel }) {
                   ? <a href={smsLink(from.phone, reqText(d))} style={{ ...ghost, textDecoration: "none", display: "inline-block", color: C.cream }}>Text {d.from}</a>
                   : <span style={{ fontSize: 12, color: C.sage, alignSelf: "center" }}>Add {d.from}'s number to text them</span>}
               </div>
-              {!from.venmo && <div style={{ fontSize: 11, color: C.tan, marginTop: 6 }}>No venmo handle for {d.from}, so Venmo will open with the amount filled in and you pick the person. Add it under Edit players to skip that step.</div>}
+              <div style={{ marginTop: 8 }}>
+                <button onClick={() => setOpenContact(openContact === d.from ? "" : d.from)} style={link}>
+                  {openContact === d.from ? "close" : (from.venmo || from.phone ? "edit " + d.from + "'s venmo and phone" : "add " + d.from + "'s venmo and phone")}
+                </button>
+              </div>
+              {openContact === d.from && onContact && (
+                <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                  <input placeholder="venmo handle" defaultValue={from.venmo || ""}
+                         onBlur={(e) => onContact(d.from, "venmo", e.target.value)}
+                         style={{ ...inp, flex: 1, fontSize: 15 }} />
+                  <input placeholder="phone" inputMode="tel" defaultValue={from.phone || ""}
+                         onBlur={(e) => onContact(d.from, "phone", e.target.value)}
+                         style={{ ...inp, flex: 1, fontSize: 15 }} />
+                </div>
+              )}
             </div>
           );
         })}
@@ -1124,8 +1167,10 @@ function Setup({ onCreate, onCancel, cloud }) {
 }
 
 /* ---------- hole entry (scorekeeper only) ---------- */
-function HoleEntry({ g, onSave }) {
-  const hole = (g.holes || []).length + 1;
+function HoleEntry({ g, index, onSave, onGo, onDropLast }) {
+  const played = (g.holes || []).length;
+  const hole = index + 1;
+  const existing = index < played ? g.holes[index] : null;
   const players = g.players || [];
   const [pts, setPts] = useState({});
   const [snk, setSnk] = useState({});
@@ -1133,18 +1178,39 @@ function HoleEntry({ g, onSave }) {
   const wolfOn = !!(g.games && g.games.wolf);
   const snakeOn = !!(g.games && g.games.snake);
 
-  useEffect(() => { setPts({}); setSnk({}); }, [hole]);
+  useEffect(() => {
+    const w = {}, sn = {};
+    if (existing) {
+      Object.keys(existing.wolf || {}).forEach((n) => { w[n] = String(existing.wolf[n]); });
+      ((existing.snake) || []).forEach((n) => { sn[n] = true; });
+    }
+    setPts(w); setSnk(sn);
+  }, [index, played]);
 
   function save() {
     const w = {};
     players.forEach((p) => { const v = parseInt(pts[p.name], 10); if (!isNaN(v) && v > 0) w[p.name] = v; });
     const s = players.map((p) => p.name).filter((n) => snk[n]);
-    onSave({ wolf: w, snake: s });
+    onSave({ wolf: w, snake: s }, index);
   }
+
+  const canBack = index > 0;
+  const canFwd = index < played;
 
   return (
     <div style={box}>
-      <div style={{ fontSize: 26, color: "#f7f2e6", fontWeight: 700, marginBottom: 12 }}>Hole {hole}</div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+        <button onClick={() => canBack && onGo(index - 1)} disabled={!canBack}
+                style={{ ...ghost, padding: "8px 12px", fontSize: 14, opacity: canBack ? 1 : 0.3 }}>&larr; Previous hole</button>
+        <div style={{ fontSize: 26, color: "#f7f2e6", fontWeight: 700 }}>Hole {hole}</div>
+        <button onClick={() => canFwd && onGo(index + 1)} disabled={!canFwd}
+                style={{ ...ghost, padding: "8px 12px", fontSize: 14, opacity: canFwd ? 1 : 0.3 }}>Next hole &rarr;</button>
+      </div>
+      {existing && (
+        <div style={{ fontSize: 12, color: C.gold, marginBottom: 10 }}>
+          Already scored. Change anything and hit Update to fix it.
+        </div>
+      )}
 
       {players.map((p) => (
         <div key={p.name} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0", borderBottom: "1px solid " + C.line }}>
@@ -1153,11 +1219,14 @@ function HoleEntry({ g, onSave }) {
             {wolfOn && p.name === wolfName && <span style={{ marginLeft: 8, fontSize: 11, color: C.gold, letterSpacing: "0.14em", fontWeight: 700 }}>WOLF</span>}
           </span>
           {snakeOn && (
-            <button onClick={() => setSnk({ ...snk, [p.name]: !snk[p.name] })}
-                    style={{ padding: "7px 11px", borderRadius: 9, fontSize: 13, cursor: "pointer", letterSpacing: "0.04em",
-                             border: "1px solid " + (snk[p.name] ? C.red : C.border),
-                             background: snk[p.name] ? C.red : "transparent", color: snk[p.name] ? "#2a0f0b" : C.sage, fontWeight: snk[p.name] ? 700 : 400 }}>
-              3 putt
+            <button onClick={() => setSnk(Object.assign({}, snk, { [p.name]: !snk[p.name] }))}
+                    style={{ padding: "8px 15px", borderRadius: 9, fontSize: 14, cursor: "pointer",
+                             letterSpacing: "0.1em", textTransform: "uppercase", fontWeight: 700,
+                             border: "2px solid " + C.red,
+                             background: snk[p.name] ? C.red : "rgba(224,138,122,0.14)",
+                             color: snk[p.name] ? "#2a0f0b" : C.red,
+                             boxShadow: snk[p.name] ? "0 0 0 3px rgba(224,138,122,0.25)" : "none" }}>
+              Snake
             </button>
           )}
           {wolfOn && (
@@ -1171,8 +1240,13 @@ function HoleEntry({ g, onSave }) {
       {wolfOn && <div style={{ fontSize: 11, color: C.sage, marginTop: 10 }}>Only points won get entered. Zeros and blanks add nothing.</div>}
 
       <button onClick={save} style={{ ...solid, width: "100%", marginTop: 12, padding: 14, fontSize: 18 }}>
-        Save hole {hole}
+        {existing ? "Update hole " + hole : "Save hole " + hole}
       </button>
+      {played > 0 && index === played - 1 && (
+        <div style={{ textAlign: "center", marginTop: 10 }}>
+          <button onClick={onDropLast} style={{ ...link, color: C.red }}>remove hole {played} completely</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -1195,6 +1269,7 @@ function App() {
   const [roundsLoading, setRoundsLoading] = useState(false);
   const [hidden, setHidden] = useState(getHidden);
   const [busy, setBusy] = useState(false);
+  const [holeIdx, setHoleIdx] = useState(null);
   const [cloud, setCloud] = useState([]);
   const [draft, setDraft] = useState(null);
   const [editErr, setEditErr] = useState("");
@@ -1296,21 +1371,28 @@ function App() {
     setScreen("game");
   }
 
-  function saveHole(entry) {
+  function saveHole(entry, index) {
     if (!g) return;
-    const holes = (g.holes || []).concat([entry]);
+    const cur = g.holes || [];
+    const editing = index < cur.length;
+    const holes = editing
+      ? cur.map((h, i) => (i === index ? entry : h))
+      : cur.concat([entry]);
     const next = Object.assign({}, g, { holes: holes });
     const line = caddieLine(next, holes.length);
     setG(Object.assign({}, next, { comment: line }));
     setComment(line);
     push({ holes: holes, comment: line });
+    setHoleIdx(editing ? index : null);
   }
-  function undoHole() {
+  function dropLastHole() {
     if (!g || !(g.holes || []).length) return;
+    if (!confirm("Remove hole " + g.holes.length + " completely?")) return;
     const holes = g.holes.slice(0, -1);
     setG(Object.assign({}, g, { holes: holes, comment: "" }));
     setComment("");
     push({ holes: holes, comment: "" });
+    setHoleIdx(null);
   }
   function finish() {
     if (!confirm("Finish the round and settle up?")) return;
@@ -1321,6 +1403,13 @@ function App() {
   function reopen() { push({ done: false }); setG(Object.assign({}, g, { done: false })); setScreen("game"); }
   function takeOver() { if (!confirm("Take over as scorekeeper?")) return; push({ keeper: ME }); }
   function leave() { setRoom(""); setG(null); setScreen("home"); try { localStorage.removeItem(ROOMKEY); } catch (e) {} }
+  function setContact(name, field, val) {
+    if (!g) return;
+    const players = (g.players || []).map((p) => (p.name === name ? Object.assign({}, p, { [field]: val.trim() }) : p));
+    setG(Object.assign({}, g, { players: players }));
+    push({ players: players });
+    seedRoster(players);
+  }
   function openEdit() {
     setEditErr("");
     setDraft((g.players || []).map((p) => ({ orig: p.name, name: p.name, venmo: p.venmo || "", phone: p.phone || "" })));
@@ -1459,7 +1548,7 @@ function App() {
   );
 
   /* ----- home ----- */
-  if (screen === "home" || (!g && screen !== "setup")) {
+  if (screen === "home" || (!g && screen !== "setup" && screen !== "people")) {
     return (
       <div style={wrap}>
         <div style={inner}>
@@ -1564,11 +1653,13 @@ function App() {
           </div>
         )}
 
-        <HoleStrip g={g} current={finished ? 0 : hole} />
+        <HoleStrip g={g}
+          current={finished ? 0 : (holeIdx === null ? hole : holeIdx + 1)}
+          onPick={keeper && !finished ? (h) => setHoleIdx(h - 1) : null} />
 
         {screen === "settle" || finished ? (
           <div>
-            <Settle g={g}
+            <Settle g={g} onContact={keeper ? setContact : null}
               onBack={keeper ? reopen : (finished ? null : () => setScreen("game"))}
               backLabel={keeper ? "Reopen the round" : "Back to the card"} />
           </div>
@@ -1590,7 +1681,11 @@ function App() {
 
             {inCash && <CashAlley g={g} />}
 
-            {keeper && <HoleEntry g={g} onSave={saveHole} />}
+            {keeper && (
+              <HoleEntry g={g}
+                index={Math.min(holeIdx === null ? (g.holes || []).length : holeIdx, (g.totalHoles || 18) - 1)}
+                onSave={saveHole} onGo={setHoleIdx} onDropLast={dropLastHole} />
+            )}
 
             {comment && (
               <div style={{ ...box, borderColor: C.gold, borderLeft: "3px solid " + C.gold }}>
@@ -1604,13 +1699,10 @@ function App() {
 
             {keeper && (
               <div>
-                <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
-                  <button onClick={undoHole} style={{ ...ghost, flex: 1 }}>Undo last hole</button>
-                  <button onClick={draft ? savePlayers : openEdit}
-                          style={editDirty ? { ...solid, flex: 1 } : { ...ghost, flex: 1 }}>
-                    {draft ? "Save" : "Edit players"}
-                  </button>
-                </div>
+                <button onClick={draft ? savePlayers : openEdit}
+                        style={Object.assign({ width: "100%", marginBottom: 10 }, editDirty ? solid : ghost)}>
+                  {draft ? "Save players" : "Edit players and contacts"}
+                </button>
                 {draft && (
                   <div style={box}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
