@@ -29,7 +29,7 @@
 const { useState, useEffect, useRef } = React;
 
 /* ---------- constants ---------- */
-const VERSION = "v10";
+const VERSION = "v11";
 const COL = "golfrooms";
 const DEVKEY = "golf-device";
 const ROOMKEY = "golf-room";
@@ -930,13 +930,13 @@ function Settle({ g, onBack, backLabel, onContact }) {
                   {openContact === d.from ? "close" : (from.venmo || from.phone ? "edit " + d.from + "'s venmo and phone" : "add " + d.from + "'s venmo and phone")}
                 </button>
               </div>
-              {openContact === d.from && onContact && (
+              {openContact === d.from && (
                 <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
                   <input placeholder="venmo handle" defaultValue={from.venmo || ""}
-                         onBlur={(e) => onContact(d.from, "venmo", e.target.value)}
+                         onBlur={(e) => onContact && onContact(d.from, "venmo", e.target.value)}
                          style={{ ...inp, flex: 1, fontSize: 15 }} />
                   <input placeholder="phone" inputMode="tel" defaultValue={from.phone || ""}
-                         onBlur={(e) => onContact(d.from, "phone", e.target.value)}
+                         onBlur={(e) => onContact && onContact(d.from, "phone", e.target.value)}
                          style={{ ...inp, flex: 1, fontSize: 15 }} />
                 </div>
               )}
@@ -1643,9 +1643,15 @@ function App() {
           {[g.games && g.games.wolf ? "Wolf" : null, g.games && g.games.snake ? "Snake" : null].filter(Boolean).join(" + ")}
         </div>
         <h1 style={{ textAlign: "center", fontSize: 36, margin: "2px 0 4px", color: "#f7f2e6" }}>{g.id}</h1>
-        <div style={{ textAlign: "center", fontSize: 12, color: C.sage, marginBottom: 16 }}>
+        <div style={{ textAlign: "center", fontSize: 12, color: C.sage, marginBottom: 8 }}>
           {keeper ? "You are keeping score" : "Watching"} &nbsp;&middot;&nbsp; {(g.holes || []).length} of {g.totalHoles || 18} holes
         </div>
+        {!keeper && (
+          <div style={{ textAlign: "center", marginBottom: 16 }}>
+            <button onClick={takeOver} style={{ ...ghost, padding: "6px 14px", fontSize: 13 }}>Take over this round</button>
+          </div>
+        )}
+        {keeper && <div style={{ marginBottom: 16 }} />}
 
         {dbErr && (
           <div style={{ ...box, borderColor: C.red, borderLeft: "3px solid " + C.red }}>
@@ -1659,16 +1665,15 @@ function App() {
 
         {screen === "settle" || finished ? (
           <div>
-            <Settle g={g} onContact={keeper ? setContact : null}
+            <Settle g={g} onContact={setContact}
               onBack={keeper ? reopen : (finished ? null : () => setScreen("game"))}
               backLabel={keeper ? "Reopen the round" : "Back to the card"} />
           </div>
         ) : (
           <div>
             {!keeper && (
-              <div style={{ ...box, borderColor: C.border, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <div style={{ fontSize: 13, color: C.sage }}>Watch only. Somebody else has the card.</div>
-                <button onClick={takeOver} style={{ ...ghost, padding: "7px 12px", fontSize: 13 }}>Take over</button>
+              <div style={{ ...box, borderColor: C.border }}>
+                <div style={{ fontSize: 13, color: C.sage }}>Watch only. Somebody else has the card. Tap Take over up top if it should be you.</div>
               </div>
             )}
 
@@ -1788,7 +1793,7 @@ function PeopleScreen({ rounds, loading, hidden, busy, onRename, onRemove, onHid
                       style={{ ...ghost, padding: "6px 12px", fontSize: 14, opacity: (busy || !x.mine) ? 0.35 : 1, color: C.red, borderColor: "#5a2020" }}>Delete</button>
               {!x.mine && <button disabled={busy} onClick={() => onHide(x.name)} style={{ ...ghost, padding: "6px 12px", fontSize: 14 }}>Hide on this phone</button>}
             </div>
-            {!x.mine && <div style={{ fontSize: 11, color: C.tan, marginTop: 6 }}>Somebody else started every round with this name, so only they can change it.</div>}
+            {!x.mine && <div style={{ fontSize: 11, color: C.tan, marginTop: 6 }}>No round with this name is claimed by this phone. Open the round and tap Take over, then come back here.</div>}
           </div>
         ))}
         {hidden && hidden.length > 0 && (
