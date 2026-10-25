@@ -29,12 +29,13 @@
 const { useState, useEffect, useRef } = React;
 
 /* ---------- constants ---------- */
-const VERSION = "v11";
+const VERSION = "v12";
 const COL = "golfrooms";
 const DEVKEY = "golf-device";
 const ROOMKEY = "golf-room";
 const ROSTERKEY = "golf-roster";
 const HIDEKEY = "golf-hidden";
+const MEKEY = "golf-me";
 const PREFKEY = "golf-prefs";
 const DAY = 24 * 60 * 60 * 1000;
 const C = {
@@ -123,6 +124,11 @@ function mergeRoster(local, cloud) {
   });
   return out;
 }
+/* Who is holding this phone. Name plus their own venmo and phone,
+   so the app can fill it in for them in every round they join. */
+function getMe() { return readJSON(MEKEY, null) || { name: "", venmo: "", phone: "" }; }
+function saveMe(m) { writeJSON(MEKEY, { name: m.name || "", venmo: (m.venmo || "").trim(), phone: (m.phone || "").trim() }); }
+
 /* Names Jesse has removed from the saved list. Kept separately so a
    cloud refresh cannot quietly bring them back. */
 function getHidden() { return readJSON(HIDEKEY, []); }
@@ -791,10 +797,15 @@ function PaysList({ list }) {
   );
 }
 
-function Settle({ g, onBack, backLabel, onContact }) {
+function Settle({ g, onBack, backLabel, onContact, meName }) {
   const players = g.players || [];
   const names = players.map((p) => p.name);
-  const [who, setWho] = useState(names.length ? names[0] : "");
+  const [who, setWho] = useState(
+    (meName && names.indexOf(meName) >= 0) ? meName : (names.length ? names[0] : "")
+  );
+  useEffect(() => {
+    if (meName && names.indexOf(meName) >= 0) setWho(meName);
+  }, [meName]);
   const wolfOn = !!(g.games && g.games.wolf);
   const snakeOn = !!(g.games && g.games.snake);
   const t = wolfTotals(players, g.holes);
@@ -902,7 +913,7 @@ function Settle({ g, onBack, backLabel, onContact }) {
       <History g={g} detail={true} />
 
       <div style={box}>
-        <div style={eyebrow}>Collect your money</div>
+        <div style={eyebrow}>{who === meName ? "Collect your money" : "Money for " + who}</div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
           {players.map((p) => (<Chip key={p.name} label={p.name} on={p.name === who} onClick={() => setWho(p.name)} />))}
         </div>
@@ -976,7 +987,8 @@ function Setup({ onCreate, onCancel, cloud }) {
 
   const [wolf, setWolf] = useState(prefs.wolf !== false);
   const [snake, setSnake] = useState(prefs.snake !== false);
-  const [names, setNames] = useState([]);
+  const myself = getMe();
+  const [names, setNames] = useState(myself.name ? [myself.name] : []);
   const [typed, setTyped] = useState("");
   const [code, setCode] = useState("");
   const [stake, setStake] = useState(prefs.snakeStake || 10);
@@ -1002,7 +1014,12 @@ function Setup({ onCreate, onCancel, cloud }) {
     const players = names.map((n) => {
       const r = roster.find((x) => x.name.toLowerCase() === n.toLowerCase()) || {};
       const c = contact[n] || {};
-      return { name: n, venmo: (c.venmo !== undefined ? c.venmo : r.venmo) || "", phone: (c.phone !== undefined ? c.phone : r.phone) || "" };
+      const mine = (myself.name && myself.name.toLowerCase() === n.toLowerCase()) ? myself : {};
+      return {
+        name: n,
+        venmo: (c.venmo !== undefined ? c.venmo : (mine.venmo || r.venmo)) || "",
+        phone: (c.phone !== undefined ? c.phone : (mine.phone || r.phone)) || "",
+      };
     });
     writeJSON(PREFKEY, { wolf, snake, snakeStake: Number(stake) || 10, snakeGrow: grow, snakePayout: payout, totalHoles: Number(totalHoles) || 18, cashHole: Number(cashHole) || 15 });
     bumpRoster(players);
@@ -1270,6 +1287,8 @@ function App() {
   const [hidden, setHidden] = useState(getHidden);
   const [busy, setBusy] = useState(false);
   const [holeIdx, setHoleIdx] = useState(null);
+  const [me, setMe] = useState(getMe);
+  const [meOpen, setMeOpen] = useState(false);
   const [cloud, setCloud] = useState([]);
   const [draft, setDraft] = useState(null);
   const [editErr, setEditErr] = useState("");
@@ -1338,6 +1357,10 @@ function App() {
     }).catch((e) => setDbErr(dbMsg(e)));
   }, []);
 
+  useEffect(() => {
+    if (g && me.name) pushMyContact(me);
+  }, [g && g.id, me.name]);
+
   function fireNotice(game, holeCount) {
     if (!notify || !("Notification" in window) || Notification.permission !== "granted") return;
     const t = wolfTotals(game.players, game.holes);
@@ -1400,15 +1423,55 @@ function App() {
     setG(Object.assign({}, g, { done: true }));
     setScreen("settle");
   }
+  function playAnother() {
+    if (!g) return;
+    const n = (g.totalHoles || 18) + 1;
+    setG(Object.assign({}, g, { totalHoles: n }));
+    push({ totalHoles: n });
+    setHoleIdx(null);
+  }
   function reopen() { push({ done: false }); setG(Object.assign({}, g, { done: false })); setScreen("game"); }
   function takeOver() { if (!confirm("Take over as scorekeeper?")) return; push({ keeper: ME }); }
   function leave() { setRoom(""); setG(null); setScreen("home"); try { localStorage.removeItem(ROOMKEY); } catch (e) {} }
+  /* Say which player on the card is you, then the app fills your venmo
+     and phone into this round and every round after it. */
+  function claimPlayer(name) {
+    const saved = getMe();
+    const p = ((g && g.players) || []).find((x) => x.name === name) || {};
+    const next = {
+      name: name,
+      venmo: saved.venmo || p.venmo || "",
+      phone: saved.phone || p.phone || "",
+    };
+    saveMe(next); setMe(next); setMeOpen(false);
+    pushMyContact(next);
+  }
+  function pushMyContact(m) {
+    if (!g || !m || !m.name) return;
+    const p = (g.players || []).find((x) => x.name === m.name);
+    if (!p) return;
+    const needVenmo = m.venmo && m.venmo !== p.venmo;
+    const needPhone = m.phone && m.phone !== p.phone;
+    if (!needVenmo && !needPhone) return;
+    const players = g.players.map((x) => (x.name === m.name
+      ? Object.assign({}, x, { venmo: m.venmo || x.venmo, phone: m.phone || x.phone })
+      : x));
+    setG(Object.assign({}, g, { players: players }));
+    push({ players: players });
+  }
+  function updateMe(field, val) {
+    const next = Object.assign({}, me, { [field]: val.trim() });
+    saveMe(next); setMe(next);
+    pushMyContact(next);
+  }
+
   function setContact(name, field, val) {
     if (!g) return;
     const players = (g.players || []).map((p) => (p.name === name ? Object.assign({}, p, { [field]: val.trim() }) : p));
     setG(Object.assign({}, g, { players: players }));
     push({ players: players });
     seedRoster(players);
+    if (me.name === name) { const n = Object.assign({}, me, { [field]: val.trim() }); saveMe(n); setMe(n); }
   }
   function openEdit() {
     setEditErr("");
@@ -1561,6 +1624,36 @@ function App() {
             </div>
           )}
 
+          <div style={box}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={eyebrow}>This phone</div>
+              <button onClick={() => setMeOpen(!meOpen)} style={{ ...link, marginBottom: 12 }}>{meOpen ? "done" : "edit"}</button>
+            </div>
+            {!meOpen && (
+              <div style={{ fontSize: 17, color: me.name ? C.cream : C.sage }}>
+                {me.name
+                  ? <span>You are <b style={{ color: C.gold }}>{me.name}</b>{me.venmo ? <span style={{ color: C.sage, fontSize: 14 }}> &middot; @{me.venmo}</span> : ""}</span>
+                  : "Tap edit and tell the app who you are. Then it knows whose money to collect."}
+              </div>
+            )}
+            {meOpen && (
+              <div>
+                <input placeholder="your name" value={me.name}
+                       onChange={(e) => { const n = Object.assign({}, me, { name: e.target.value }); setMe(n); saveMe(n); }}
+                       style={{ ...inp, width: "100%", fontSize: 17, marginBottom: 8 }} />
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input placeholder="your venmo handle" defaultValue={me.venmo}
+                         onBlur={(e) => updateMe("venmo", e.target.value)} style={{ ...inp, flex: 1, fontSize: 15 }} />
+                  <input placeholder="your phone" inputMode="tel" defaultValue={me.phone}
+                         onBlur={(e) => updateMe("phone", e.target.value)} style={{ ...inp, flex: 1, fontSize: 15 }} />
+                </div>
+                <div style={{ fontSize: 11, color: C.sage, marginTop: 8 }}>
+                  Saved on this phone. Any round you join with this name gets your venmo filled in for you.
+                </div>
+              </div>
+            )}
+          </div>
+
           <button onClick={() => setScreen("setup")} style={{ ...solid, width: "100%", padding: 16, fontSize: 19, marginBottom: 14 }}>Start a new round</button>
 
           <div style={box}>
@@ -1629,7 +1722,8 @@ function App() {
 
   /* ----- in a room ----- */
   const hole = (g.holes || []).length + 1;
-  const finished = !!g.done || hole > (g.totalHoles || 18);
+  const finished = !!g.done;
+  const atTheEnd = !g.done && (g.holes || []).length >= (g.totalHoles || 18);
   const inCash = !!(g.games && g.games.wolf) && hole >= (g.cashHole || 15);
 
   return (
@@ -1647,11 +1741,41 @@ function App() {
           {keeper ? "You are keeping score" : "Watching"} &nbsp;&middot;&nbsp; {(g.holes || []).length} of {g.totalHoles || 18} holes
         </div>
         {!keeper && (
-          <div style={{ textAlign: "center", marginBottom: 16 }}>
+          <div style={{ textAlign: "center", marginBottom: 10 }}>
             <button onClick={takeOver} style={{ ...ghost, padding: "6px 14px", fontSize: 13 }}>Take over this round</button>
           </div>
         )}
-        {keeper && <div style={{ marginBottom: 16 }} />}
+
+        {(g.players || []).some((p) => p.name === me.name) ? (
+          <div style={{ textAlign: "center", fontSize: 12, color: C.sage, marginBottom: 16 }}>
+            You are <b style={{ color: C.gold }}>{me.name}</b>
+            <button onClick={() => setMeOpen(true)} style={{ ...link, marginLeft: 8, fontSize: 12 }}>not you?</button>
+          </div>
+        ) : (
+          <div style={{ ...box, borderColor: C.gold, borderLeft: "3px solid " + C.gold }}>
+            <div style={{ fontSize: 15, color: C.cream, marginBottom: 10 }}>Which one of these is you?</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {(g.players || []).map((p) => (
+                <Chip key={p.name} label={p.name} on={false} onClick={() => claimPlayer(p.name)} />
+              ))}
+            </div>
+            <div style={{ fontSize: 11, color: C.sage, marginTop: 10 }}>
+              The app only needs this once. After that it knows whose money to collect and fills in your venmo.
+            </div>
+          </div>
+        )}
+
+        {meOpen && (g.players || []).length > 0 && (
+          <div style={{ ...box, borderColor: C.border }}>
+            <div style={eyebrow}>Pick yourself</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {(g.players || []).map((p) => (
+                <Chip key={p.name} label={p.name} on={p.name === me.name} onClick={() => claimPlayer(p.name)} />
+              ))}
+            </div>
+            <button onClick={() => setMeOpen(false)} style={{ ...link, marginTop: 10 }}>cancel</button>
+          </div>
+        )}
 
         {dbErr && (
           <div style={{ ...box, borderColor: C.red, borderLeft: "3px solid " + C.red }}>
@@ -1665,7 +1789,7 @@ function App() {
 
         {screen === "settle" || finished ? (
           <div>
-            <Settle g={g} onContact={setContact}
+            <Settle g={g} onContact={setContact} meName={me.name}
               onBack={keeper ? reopen : (finished ? null : () => setScreen("game"))}
               backLabel={keeper ? "Reopen the round" : "Back to the card"} />
           </div>
@@ -1685,6 +1809,21 @@ function App() {
             )}
 
             {inCash && <CashAlley g={g} />}
+
+            {keeper && atTheEnd && (
+              <div style={{ ...box, borderColor: C.gold, borderLeft: "3px solid " + C.gold }}>
+                <div style={{ ...eyebrow, color: C.gold }}>{(g.holes || []).length} holes are in</div>
+                <div style={{ fontSize: 15, color: C.cream, marginBottom: 14, lineHeight: 1.45 }}>
+                  Call it, or keep going. Extra holes score exactly the same and cash alley stays on.
+                </div>
+                <div style={{ display: "flex", gap: 10 }}>
+                  <button onClick={playAnother} style={{ ...ghost, flex: 1, color: C.cream, borderColor: C.gold }}>
+                    Play hole {(g.holes || []).length + 1}
+                  </button>
+                  <button onClick={finish} style={{ ...solid, flex: 1 }}>Finish and settle up</button>
+                </div>
+              </div>
+            )}
 
             {keeper && (
               <HoleEntry g={g}
@@ -1741,7 +1880,7 @@ function App() {
                     <div style={{ fontSize: 11, color: C.sage }}>Change a name and the whole card updates with it, including holes already played.</div>
                   </div>
                 )}
-                <button onClick={finish} style={{ ...solid, width: "100%", padding: 14 }}>Finish and settle up</button>
+                {!atTheEnd && <button onClick={finish} style={{ ...solid, width: "100%", padding: 14 }}>Finish and settle up</button>}
                 <button onClick={() => deleteRound(g.id)} disabled={busy}
                         style={{ ...ghost, width: "100%", marginTop: 10, color: C.red, borderColor: "#5a2020", opacity: busy ? 0.5 : 1 }}>
                   Delete this round
